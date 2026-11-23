@@ -49,6 +49,7 @@ Hard rules:
  "minor_observations": ["bullets"],
  "changes": ["2-4 bullets"],
  "volatility": ["2-4 bullets"],
+ "trends": ["2-5 bullets from FACTS.trends: year-on-year changes, rising up/down swings or daily swing, stuck or missing data, early warnings from the next-day expected range; [] if FACTS.trends is missing or not available"],
  "flags_explanation": "one paragraph: why the engine flagged what it did",
  "recommendations_operations": [{"title": "...", "text": "..."}],
  "recommendations_analytics": [{"title": "...", "text": "..."}],
@@ -58,7 +59,7 @@ Hard rules:
 }"""
 
 KEYS = ["summary_bullets", "normal_behavior", "abnormality_notes", "gap_note", "minor_observations",
-        "changes", "volatility", "flags_explanation", "recommendations_operations",
+        "changes", "volatility", "trends", "flags_explanation", "recommendations_operations",
         "recommendations_analytics", "market_review", "market_note", "limitations"]
 
 
@@ -76,6 +77,40 @@ class ReportText:
 
 
 # ------------------------------------------------------------------ OpenAI
+def openai_429_reason(r) -> tuple[str, bool]:
+    """(message, worth retrying) for an HTTP 429 from OpenAI. OpenAI uses 429 for two
+    different things: no credit left on the account (code insufficient_quota - waiting
+    does not help) and too many requests in a short time (rate_limit_exceeded)."""
+    try:
+        err = (r.json() or {}).get("error") or {}
+    except Exception:  # noqa: BLE001
+        err = {}
+    code = str(err.get("code") or err.get("type") or "")
+    if "insufficient_quota" in code or "quota" in str(err.get("message", "")).lower() and "rate" not in code:
+        return ("OpenAI says the account has no credit left (insufficient quota) - add a payment method or credit at "
+                "platform.openai.com > Settings > Billing, or use a key from a project that has credit", False)
+    return "OpenAI rate limit reached (too many requests in a short time) - wait a minute and try again", True
+
+
+def post_openai(payload: dict, api_key: str, timeout: float):
+    """POST to OpenAI; on a short rate limit, wait (Retry-After, at most 20 s) and try once more."""
+    import time
+    for attempt in (1, 2):
+        r = requests.post(OPENAI_URL, json=payload, timeout=timeout,
+                          headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
+        if r.status_code != 429 or attempt == 2:
+            return r
+        msg, retry = openai_429_reason(r)
+        if not retry:
+            return r
+        try:
+            wait = float(r.headers.get("retry-after") or r.headers.get("x-ratelimit-reset-requests", "").rstrip("s") or 5)
+        except (TypeError, ValueError):
+            wait = 5.0
+        time.sleep(min(max(wait, 1.0), 20.0))
+    return r
+
+
 def call_openai(facts: dict, reference_text: str, api_key: str, model: str, timeout: float) -> dict:
     if requests is None:
         raise AIReportError("The 'requests' package is not installed.")
@@ -84,14 +119,13 @@ def call_openai(facts: dict, reference_text: str, api_key: str, model: str, time
     payload = {"model": model, "temperature": 0.2, "response_format": {"type": "json_object"},
                "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]}
     try:
-        r = requests.post(OPENAI_URL, json=payload, timeout=timeout,
-                          headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
+        r = post_openai(payload, api_key, timeout)
     except Exception as exc:
         raise AIReportError(f"Could not reach OpenAI: {exc.__class__.__name__}") from None
     if r.status_code == 401:
         raise AIReportError("OpenAI rejected the API key (check [openai] api_key in config.local.ini).")
     if r.status_code == 429:
-        raise AIReportError("OpenAI rate limit or quota reached - try again later or check billing.")
+        raise AIReportError(openai_429_reason(r)[0] + ".")
     if r.status_code >= 400:
         raise AIReportError(f"OpenAI returned HTTP {r.status_code}.")
     try:
@@ -195,6 +229,7 @@ def builtin_text(f: dict) -> dict:
                     f"{ch['abnormal_change_in_transition_pct']}% of abnormal-change flags fall in schedule transition hours."],
         "volatility": [f"Daily variability of changes stays between {vol['daily_step_std_min']} and {vol['daily_step_std_max']}{u}."]
                       + [f"{d['date']} had {d['reversals_per_100']} reversals per 100 readings." for d in vol["unstable_days"]],
+        "trends": [x["text"] for x in (f.get("trends") or {}).get("signals", [])][:5],
         "flags_explanation": f"{fl['extreme_in_transition_pct']}% of extreme flags ({fl['extreme_in_transition_hours']} of "
                              f"{fl['extreme_readings']}) fall in schedule transition hours, and {fl['extreme_with_tiny_variability']} "
                              f"came from periods with almost no variability.",

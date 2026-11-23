@@ -151,6 +151,8 @@
           <span class="cx-lbl">Save</span>
           <button data-cx="saveview" title="Save what is on screen now as a PNG image">View (PNG)</button>
           <button data-cx="savepage" title="Save the whole current page, including the part scrolled off screen, as a PNG image">Full page (PNG)</button>
+          <button data-cx="saveview3d" title="Save what is on screen now as a 3D PNG image">View 3D (PNG)</button>
+          <button data-cx="savepage3d" title="Save the whole current page as a 3D PNG image">Full page 3D (PNG)</button>
           <button data-cx="savecsv" title="Save the readings on the current page as an Excel file">Data (Excel)</button>
         </div>
       </div>
@@ -201,6 +203,8 @@
     });
     q('[data-cx=saveview]').onclick = () => saveImage(false);
     q('[data-cx=savepage]').onclick = () => saveImage(true);
+    q('[data-cx=saveview3d]').onclick = (e) => saveImage3D(false, e.currentTarget);
+    q('[data-cx=savepage3d]').onclick = (e) => saveImage3D(true, e.currentTarget);
     q('[data-cx=savecsv]').onclick = saveCsv;
     q('[data-cx=nextx]').onclick = () => jumpExtreme(+1);
     q('[data-cx=prevx]').onclick = () => jumpExtreme(-1);
@@ -619,6 +623,58 @@
       download(blob, name);
       flash(`Saved ${name}` + (scale < 1 ? ' (scaled down to fit)' : ''));
     }, 'image/png');
+  }
+
+  // 3D picture of the view / page, drawn on the server (same 3D style as the reports)
+  const MAX_3D_POINTS = 60000;
+  function thinFor3D(rows) {
+    if (rows.length <= MAX_3D_POINTS) return rows;
+    const step = Math.ceil(rows.length / (MAX_3D_POINTS * 0.8));
+    return rows.filter((r, i) => i % step === 0 || i === rows.length - 1 || isExtreme(r)).slice(0, MAX_3D_POINTS);
+  }
+
+  async function saveImage3D(full, btn) {
+    if (!S.layout || !S.layout.data.length) { flash('Run an analysis first.'); return; }
+    hideTip();
+    const L = S.layout;
+    const [i0, i1] = visibleIndexRange(full);
+    const first = L.data[i0], last = L.data[i1];
+    const rows = thinFor3D(L.data.slice(i0, i1 + 1).map((r) => ({
+      Timestamp: r.Timestamp, Value: num(r.Value), MovingAverage: num(r.MovingAverage),
+      UpperLimit: num(r.UpperLimit), LowerLimit: num(r.LowerLimit), State: r.State || '',
+    })));
+    const rowsTxt = `rows ${(pageStart() + i0 + 1).toLocaleString()}-${(pageStart() + i1 + 1).toLocaleString()} of ${S.rows.length.toLocaleString()}`;
+    const badge = document.title.match(/\(Build \d+\)/);
+    const body = {
+      rows,
+      title: `${seriesName()} - Extreme & Change Analysis (3D)`,
+      subtitle: `${fmtTime(first.Timestamp, true)} to ${fmtTime(last.Timestamp, true)}   |   page ${S.page + 1} of ${pageCount()}   |   ${rowsTxt}`,
+      value_label: seriesName(),
+      show: Object.assign({}, S.show),
+      footer: `Saved ${new Date().toLocaleString()}${badge ? '  ' + badge[0] : ''}`,
+    };
+    const name = window.TAL_fileName   // <source>_extreme_chart_p<N>_full|view_3d_<dates>.png
+      ? window.TAL_fileName(`extreme_chart_p${S.page + 1}_${full ? 'full' : 'view'}_3d`, [first, last], 'png')
+      : `extreme_chart_${safe(seriesName())}_${stamp(first.Timestamp)}_to_${stamp(last.Timestamp)}_p${S.page + 1}${full ? '_full' : '_view'}_3d.png`;
+    const label = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = 'Drawing 3D...'; }
+    flash('Drawing the 3D image...');
+    try {
+      const res = await fetch('/api/chart3d', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        let msg = `Could not create the 3D image (${res.status}).`;
+        try { msg = (await res.json()).error || msg; } catch (e) { /* not JSON */ }
+        flash(msg); return;
+      }
+      download(await res.blob(), name);
+      flash(`Saved ${name}` + (rows.length < i1 - i0 + 1 ? ' (thinned to fit; every extreme kept)' : ''));
+    } catch (e) {
+      flash('Could not create the 3D image - is the app still running?');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = label; }
+    }
   }
 
   async function saveCsv() {   // saves an Excel workbook (.xlsx) - name kept for the button wiring

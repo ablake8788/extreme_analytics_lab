@@ -18,7 +18,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+import numpy as np
 import pandas as pd
+from app.services import charts3d
 
 STATE_COLORS = {
     "Extreme triggered": "#b5316b",
@@ -37,6 +39,10 @@ def render_chart_png(table: pd.DataFrame, value_label: str, ext_params) -> bytes
     """Renders the value series with upper/lower bands and state-colored
     points, matching the style used in the manual analysis report. Returns
     raw PNG bytes."""
+    if charts3d.enabled():
+        _png3d = charts3d.run('render_chart_png', charts3d.analysis_chart, table, value_label, ext_params)
+        if _png3d:
+            return _png3d
     t = table.copy()
     t["Timestamp"] = pd.to_datetime(t["Timestamp"], errors="coerce")
     is_datetime = t["Timestamp"].notna().any()
@@ -111,20 +117,21 @@ def _fmt_ts(ts) -> str:
 
 def _longest_run(table: pd.DataFrame, state_set: set) -> tuple:
     """Returns (max_length, start_ts, end_ts) of the longest consecutive
-    run where State is in state_set."""
-    best_len, best_start, best_end = 0, None, None
-    cur_len, cur_start = 0, None
-    for _, row in table.iterrows():
-        if row["State"] in state_set:
-            if cur_len == 0:
-                cur_start = row["Timestamp"]
-            cur_len += 1
-            cur_end = row["Timestamp"]
-            if cur_len > best_len:
-                best_len, best_start, best_end = cur_len, cur_start, cur_end
-        else:
-            cur_len = 0
-    return best_len, best_start, best_end
+    run where State is in state_set (the first one when several are equally long)."""
+    if not len(table):
+        return 0, None, None
+    hit = table["State"].isin(state_set).to_numpy()
+    if not hit.any():
+        return 0, None, None
+    # run boundaries: starts where hit goes 0->1, ends where it goes 1->0
+    padded = np.r_[False, hit, False].astype(np.int8)
+    d = np.diff(padded)
+    starts = np.flatnonzero(d == 1)
+    ends = np.flatnonzero(d == -1) - 1
+    lengths = ends - starts + 1
+    k = int(np.argmax(lengths))                 # first longest run
+    ts = table["Timestamp"]
+    return int(lengths[k]), ts.iloc[starts[k]], ts.iloc[ends[k]]
 
 
 def _max_gap_finding(ext_params, summary: dict) -> str:

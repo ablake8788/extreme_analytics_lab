@@ -138,7 +138,7 @@
   }
 
   // Readout values: 42194 -> 42,194 and bollinger -> Bollinger
-  const METHOD_NAMES = { bollinger: 'Bollinger', ewma: 'EWMA', mad: 'MAD', percentile: 'Percentile', iqr: 'IQR' };
+  const METHOD_NAMES = { bollinger: 'Bollinger', ewma: 'EWMA', mad: 'MAD', percentile: 'Percentile', iqr: 'IQR', sametime: 'Same time' };
   function formatSummary(grid) {
     grid.querySelectorAll('.summary-item .value').forEach((el) => {
       if (el.dataset.tiFormatted === el.textContent) return;

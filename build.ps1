@@ -126,6 +126,10 @@ if (Test-Path "info_main\reference") { $pyiArgs += @("--add-data", "info_main\re
 # Include the whole app package and the Excel readers
 if (Test-Path "app\__init__.py") { $pyiArgs += @("--collect-submodules", "app") }
 $pyiArgs += @("--hidden-import", "openpyxl")
+# fast Excel reader (optional - the app falls back to openpyxl without it)
+if (Select-String -Path "requirements.txt" -Pattern "python-calamine" -Quiet) {
+    $pyiArgs += @("--hidden-import", "python_calamine")
+}
 $pyiArgs += "run.py"
 
 # 5. Clean old output and build (stop a running copy first so dist\ isn't locked)

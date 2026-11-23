@@ -184,14 +184,7 @@ def analyze():
     except (KeyError, ValueError, TypeError) as exc:
         return jsonify({"error": f"Invalid parameters: {exc}"}), 400
 
-    table = result.table.copy()
-    for col in ("Timestamp", "EventStartTime", "EventEndTime"):
-        if col in table.columns:
-            table[col] = table[col].apply(
-                lambda v: None if v is None or (hasattr(v, "__class__") and str(v) in ("NaT", "None")) or pd.isna(v) else str(v)
-            )
-    records = table.to_dict(orient="records")
-    records = [_clean_record(r) for r in records]
+    records = _fast_records(result.table)
     gaps, removed = _gaps_payload(timestamps, values, result, ext_params)
     history = _save_history(data, result, ext_params, chg_params, weights, gaps)
 
@@ -329,6 +322,27 @@ def _original_name(data: dict, fallback: str) -> str:
         return fallback
 
 
+def _fast_records(table: pd.DataFrame) -> list:
+    """Rows as JSON-ready dicts (same output as str() on the time columns plus
+    _clean_record on every row, done column by column - much faster)."""
+    cols = {}
+    for pos, c in enumerate(table.columns):
+        col = table.iloc[:, pos]          # by position: duplicate names keep the last one, like to_dict
+        if c in ("Timestamp", "EventStartTime", "EventEndTime"):
+            vals = [None if v is None or (not isinstance(v, str) and pd.isna(v)) or str(v) in ("NaT", "None") else str(v)
+                    for v in col.tolist()]
+        elif pd.api.types.is_bool_dtype(col.dtype):
+            vals = col.tolist()
+        elif pd.api.types.is_numeric_dtype(col.dtype):
+            arr = col.to_numpy()
+            vals = col.astype(object).where(np.isfinite(arr.astype(float)), None).tolist()
+        else:
+            vals = [_clean_record({"v": v})["v"] for v in col.tolist()]
+        cols[c] = vals                    # a duplicate name keeps its first position and the last values
+    names = list(cols)
+    return [dict(zip(names, row)) for row in zip(*cols.values())]
+
+
 def _clean_record(r: dict) -> dict:
     out = {}
     for k, v in r.items():
@@ -426,6 +440,245 @@ def _dl_add_category_columns(response):
     finally:
         _dl_reset_extras()
     return response
+
+
+# === Due diligence report (button under the AI report) =====================
+@api_bp.post("/due-diligence")
+def due_diligence_report():
+    """Word report that recalculates the analysis independently, checks the
+    data and the method, and gives findings, recommendations and a conclusion.
+    JSON: the analyze payload + location, units, file_base. The file is named
+    <source file base>_due_diligence_<YYYYMMDD>-<YYYYMMDD>.docx and is opened,
+    saved or downloaded through /api/ai-report/open|file|copy/<token>."""
+    from app.ai_settings import load_ai_settings
+    from app.routes import ai_report as ar
+    from app.services.due_diligence import build_due_diligence
+    from app.services.report_generator import render_chart_png
+
+    data = request.get_json(force=True) or {}
+    try:
+        timestamps, values, ext_params, chg_params, weights, filename = _load_series_and_params(data)
+        result = run_analysis(timestamps, values, ext_params, chg_params, weights, gap_times=_gap_times())
+    except DataLoadError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except (KeyError, ValueError, TypeError) as exc:
+        return jsonify({"error": f"Invalid parameters: {exc}"}), 400
+
+    value_column = data.get("value_column", "Value")
+    filename = _original_name(data, filename)
+    location = str(data.get("location") or "").strip()[:120] or value_column.split("[")[0].strip() or "Sensor"
+    units = str(data.get("units") or "").strip()[:12]
+    ts = pd.to_datetime(result.table["Timestamp"], errors="coerce").dropna()
+    start, end = (str(ts.min()), str(ts.max())) if len(ts) else ("", "")
+    name = f"{ar.file_base(data.get('file_base') or filename)}_due_diligence_{ar.period_tag(start, end)}.docx"
+    try:
+        chart = render_chart_png(result.table, value_column, ext_params)
+        blob, summary = build_due_diligence(timestamps, values, result, ext_params, chg_params, weights,
+                                            location=location, units=units, source_name=filename,
+                                            value_column=value_column, chart_png=chart)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"Could not build the due diligence report: {exc}"}), 500
+
+    s = load_ai_settings()
+    saved = ar._save_copy(s.output_folder, name, blob) if ar._mode() == "local" else ""
+    token = ar._store(blob, name)
+    return jsonify({"reports": [{"token": token, "filename": name, "size": len(blob), "saved_to": saved, "kind": "docx"}],
+                    "summary": summary, "can_open": ar._can_open(),
+                    "folder": str(s.output_folder) if (ar._mode() == "local" and s.output_folder) else ""})
+
+
+# === Application performance evaluation report (panel under Due diligence) =============
+@api_bp.post("/evaluation")
+def evaluation_report():
+    """Word report rating the application on this run's data (analytics, forecasting,
+    predictive maintenance) with the evidence. JSON: the analyze payload + location,
+    units, file_base. Named <source base>_evaluation_<YYYYMMDD>-<YYYYMMDD>.docx."""
+    from app.ai_settings import load_ai_settings
+    from app.routes import ai_report as ar
+    from app.services.app_evaluation import build_evaluation
+
+    data = request.get_json(force=True) or {}
+    try:
+        timestamps, values, ext_params, chg_params, weights, filename = _load_series_and_params(data)
+        result = run_analysis(timestamps, values, ext_params, chg_params, weights, gap_times=_gap_times())
+    except DataLoadError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except (KeyError, ValueError, TypeError) as exc:
+        return jsonify({"error": f"Invalid parameters: {exc}"}), 400
+    value_column = data.get("value_column", "Value")
+    filename = _original_name(data, filename)
+    location = str(data.get("location") or "").strip()[:120] or value_column.split("[")[0].strip() or "Sensor"
+    units = str(data.get("units") or "").strip()[:12]
+    ts = pd.to_datetime(result.table["Timestamp"], errors="coerce").dropna()
+    start, end = (str(ts.min()), str(ts.max())) if len(ts) else ("", "")
+    name = f"{ar.file_base(data.get('file_base') or filename)}_evaluation_{ar.period_tag(start, end)}.docx"
+    try:
+        blob, summary = build_evaluation(timestamps, values, result, ext_params, chg_params, weights,
+                                         location=location, units=units, source_name=filename, value_column=value_column)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"Could not build the evaluation report: {exc}"}), 500
+    s = load_ai_settings()
+    saved = ar._save_copy(s.output_folder, name, blob) if ar._mode() == "local" else ""
+    token = ar._store(blob, name)
+    return jsonify(_json_safe({"reports": [{"token": token, "filename": name, "size": len(blob), "saved_to": saved, "kind": "docx"}],
+                               "summary": summary, "can_open": ar._can_open(),
+                               "folder": str(s.output_folder) if (ar._mode() == "local" and s.output_folder) else ""}))
+
+
+# === Trends, forecast and questions (panel under Due diligence) =============
+def _analysis_for_insights(data: dict):
+    timestamps, values, ext_params, chg_params, weights, filename = _load_series_and_params(data)
+    result = run_analysis(timestamps, values, ext_params, chg_params, weights, gap_times=_gap_times())
+    return result, ext_params, _original_name(data, filename)
+
+
+@api_bp.post("/insights")
+def insights():
+    """Monthly figures, next-day expected range, early warnings and signals
+    (trend_insights.py) for the current analysis. JSON: the analyze payload + units."""
+    from app.services.trend_insights import compute_insights
+    data = request.get_json(force=True) or {}
+    try:
+        result, _, _ = _analysis_for_insights(data)
+    except DataLoadError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except (KeyError, ValueError, TypeError) as exc:
+        return jsonify({"error": f"Invalid parameters: {exc}"}), 400
+    try:
+        out = compute_insights(result.table, str(data.get("units") or "")[:12])
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"Could not calculate the trends: {exc}"}), 500
+    return jsonify(_json_safe(out))
+
+
+@api_bp.post("/insights-report")
+def insights_report():
+    """Word report of the "Trends, forecast and questions" panel: signals, monthly figures,
+    next-day expected range, early warnings and the questions asked with their answers.
+    JSON: the analyze payload + location, units, file_base, qa [{question, answer, source, model}].
+    Named <source base>_trends_<YYYYMMDD>-<YYYYMMDD>.docx. Also returns the insights for the page."""
+    from app.ai_settings import load_ai_settings
+    from app.routes import ai_report as ar
+    from app.services.trend_insights import compute_insights
+    from app.services.trends_report import build_trends_report
+    data = request.get_json(force=True) or {}
+    try:
+        result, _, filename = _analysis_for_insights(data)
+    except DataLoadError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except (KeyError, ValueError, TypeError) as exc:
+        return jsonify({"error": f"Invalid parameters: {exc}"}), 400
+    value_column = data.get("value_column", "Value")
+    location = str(data.get("location") or "").strip()[:120] or value_column.split("[")[0].strip() or "Sensor"
+    units = str(data.get("units") or "").strip()[:12]
+    qa = []
+    for x in (data.get("qa") or [])[:30]:
+        if isinstance(x, dict) and str(x.get("question") or "").strip():
+            qa.append({"question": str(x.get("question"))[:1000], "answer": str(x.get("answer") or "")[:8000],
+                       "source": str(x.get("source") or "")[:20], "model": str(x.get("model") or "")[:60]})
+    try:
+        ins = _json_safe(compute_insights(result.table, units))
+        blob = build_trends_report(ins, location=location, units=units, source_name=filename,
+                                   value_column=value_column, qa=qa)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"Could not build the trends report: {exc}"}), 500
+    ts = pd.to_datetime(result.table["Timestamp"], errors="coerce").dropna()
+    start, end = (str(ts.min()), str(ts.max())) if len(ts) else ("", "")
+    name = f"{ar.file_base(data.get('file_base') or filename)}_trends_{ar.period_tag(start, end)}.docx"
+    s = load_ai_settings()
+    saved = ar._save_copy(s.output_folder, name, blob) if ar._mode() == "local" else ""
+    token = ar._store(blob, name)
+    return jsonify({"reports": [{"token": token, "filename": name, "size": len(blob), "saved_to": saved, "kind": "docx"}],
+                    "insights": ins, "questions": len(qa), "can_open": ar._can_open(),
+                    "folder": str(s.output_folder) if (ar._mode() == "local" and s.output_folder) else ""})
+
+
+@api_bp.post("/ask")
+def ask_question():
+    """'Ask about this analysis': the question is answered by OpenAI from the
+    calculated facts only (results_facts + trend_insights + engine summary).
+    JSON: the analyze payload + question, location, units."""
+    from app.ai_settings import load_ai_settings
+    from app.services.ask_ai import ask
+    from app.services.results_facts import compute_facts
+    from app.services.trend_insights import compact, compute_insights
+    data = request.get_json(force=True) or {}
+    question = str(data.get("question") or "").strip()
+    if not question:
+        return jsonify({"error": "Type a question first."}), 400
+    try:
+        result, ext_params, filename = _analysis_for_insights(data)
+    except DataLoadError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except (KeyError, ValueError, TypeError) as exc:
+        return jsonify({"error": f"Invalid parameters: {exc}"}), 400
+    units = str(data.get("units") or "")[:12]
+    location = str(data.get("location") or "").strip()[:120] or data.get("value_column", "Sensor")
+    facts = {"location": location, "units": units, "source": filename,
+             "settings": {"baseline_method": ext_params.baseline_method, "window": ext_params.window, "k_e": ext_params.k_e},
+             "engine_summary": _json_safe(result.summary)}
+    try:
+        f = compute_facts(result.table, location=location, units=units, source_name=filename)
+        facts["facts"] = {k: f[k] for k in f if k not in ("source_name",)}
+    except Exception:  # noqa: BLE001 - the trends below still answer most questions
+        pass
+    try:
+        facts["trends"] = compact(compute_insights(result.table, units))
+    except Exception:  # noqa: BLE001
+        facts["trends"] = {"available": False}
+    s = load_ai_settings()
+    return jsonify(ask(question, _json_safe(facts), s.api_key, s.model, s.timeout_seconds))
+
+
+def _json_safe(obj):
+    """NaN / inf -> None, numpy numbers -> Python numbers (JSON cannot carry NaN)."""
+    import math
+    import numpy as np
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        v = float(obj)
+        return v if math.isfinite(v) else None
+    if isinstance(obj, (np.bool_,)):
+        return bool(obj)
+    return obj
+
+
+# === 3D PNG of the chart explorer (View 3D / Full page 3D buttons) ===========
+CHART3D_MAX_ROWS = 60000
+
+
+@api_bp.post("/chart3d")
+def chart_3d():
+    """The readings the chart explorer shows (one view or one page) drawn as a
+    3D PNG. JSON: rows [{Timestamp, Value, MovingAverage, UpperLimit,
+    LowerLimit, State}], title, subtitle, value_label, footer,
+    show {value, ma, limits, extremes}. Returns image/png."""
+    from flask import Response
+    from app.services import charts3d
+
+    data = request.get_json(silent=True) or {}
+    rows = data.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return jsonify({"error": "No readings to draw - run an analysis first."}), 400
+    if len(rows) > CHART3D_MAX_ROWS:
+        return jsonify({"error": f"Too many readings for one 3D image ({len(rows):,}); "
+                                 f"choose a smaller page (up to {CHART3D_MAX_ROWS:,})."}), 400
+    keep = ("Timestamp", "Value", "MovingAverage", "UpperLimit", "LowerLimit", "State")
+    df = pd.DataFrame([{k: r.get(k) for k in keep} for r in rows if isinstance(r, dict)])
+    show = data.get("show") if isinstance(data.get("show"), dict) else {}
+    show = {k: bool(show.get(k, True)) for k in ("value", "ma", "limits", "extremes")}
+    txt = lambda k, n: str(data.get(k) or "")[:n]  # noqa: E731
+    try:
+        png = charts3d.explorer_chart(df, txt("title", 160) or "Extreme & Change Analysis", txt("subtitle", 240),
+                                      txt("value_label", 80) or "Value", show, txt("footer", 200))
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"Could not draw the 3D chart: {exc}"}), 500
+    return Response(png, mimetype="image/png", headers={"Cache-Control": "no-store"})
 
 
 # === FULL RESET (Reset button) ===============================================

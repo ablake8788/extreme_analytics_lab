@@ -122,7 +122,7 @@ def read_reference_text(path: Path | None) -> str:
 # The same rule is in app.js (TAL_fileBase) for the files the browser makes.
 _EXT = re.compile(r"\.[A-Za-z0-9]{2,5}$")
 _LIVE_TAIL = re.compile(r"\s+\d{4}-\d{2}-\d{2}\s+to\s+\d{4}-\d{2}-\d{2}(\s*\(live\))?$", re.I)
-_KIND_TAIL = re.compile(r"_(AI|report|results|chart|extreme_listing|extreme_data|extreme_chart)(_[A-Za-z0-9]+)*_\d{8}-\d{8}$", re.I)
+_KIND_TAIL = re.compile(r"_(AI|report|results|chart|extreme_listing|extreme_data|extreme_chart|due_diligence|evaluation|trends)(_[A-Za-z0-9]+)*_\d{8}-\d{8}$", re.I)
 
 
 def file_base(name: str, limit: int = NAME_BASE_MAX) -> str:
@@ -206,9 +206,13 @@ def status():
 def _read_results(filename: str, data: bytes) -> pd.DataFrame:
     """A results file saved by the app: Excel (.xlsx, sheet "Results") or the older CSV."""
     if filename.lower().endswith((".xlsx", ".xlsm")):
-        book = pd.ExcelFile(io.BytesIO(data))
-        sheet = "Results" if "Results" in book.sheet_names else book.sheet_names[0]
-        raw = book.parse(sheet)
+        from app.services.data_loader import read_excel_fast
+        try:
+            names = pd.ExcelFile(io.BytesIO(data), engine="openpyxl").sheet_names
+        except Exception:  # noqa: BLE001
+            names = []
+        sheet = "Results" if "Results" in names else (names[0] if names else 0)
+        raw = read_excel_fast(io.BytesIO(data), sheet_name=sheet)
         if "Timestamp" in raw.columns and pd.api.types.is_datetime64_any_dtype(raw["Timestamp"]):
             raw["Timestamp"] = raw["Timestamp"].dt.round("s")     # Excel keeps times as fractions of a day
         return raw
@@ -226,6 +230,11 @@ def make_report():
         raw = _read_results(up.filename, up.read())
         facts = compute_facts(raw, location=location, units=units, source_name=Path(up.filename).name)
         prepared = prepare(raw)
+        try:
+            from app.services.trend_insights import compact, compute_insights
+            facts["trends"] = compact(compute_insights(raw, units))
+        except Exception as exc:  # noqa: BLE001 - trends are an extra; the report is built without them
+            facts["trends"] = {"available": False, "reason": f"Trends not calculated: {exc.__class__.__name__}"}
     except FactsError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
@@ -287,6 +296,22 @@ def report_file(token):
     if not path:
         return jsonify({"error": "This report is no longer available. Generate it again."}), 404
     return send_file(str(path), mimetype=MIMES[path.suffix.lower()], as_attachment=True, download_name=_display_name(path))
+
+
+@ai_report_bp.get("/print/<token>")
+def report_print(token):
+    """Printable HTML of a generated report; the browser's print dialog opens by itself."""
+    from flask import Response
+    from app.services.print_view import to_html
+    path = _report_path(token)
+    if not path:
+        return Response("<p>This report is no longer available - generate it again.</p>", status=404, mimetype="text/html")
+    name = _display_name(path)
+    try:
+        page = to_html(path.read_bytes(), name)
+    except Exception as exc:  # noqa: BLE001
+        return Response(f"<p>Could not prepare the report for printing: {exc.__class__.__name__}</p>", status=500, mimetype="text/html")
+    return Response(page, mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
 @ai_report_bp.post("/open/<token>")

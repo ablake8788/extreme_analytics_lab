@@ -7,9 +7,11 @@ Implements the Consolidated Standardized Time-Series Analytics Framework:
   - Persistence/Hysteresis: how long has a deviation sustained?
   - Materiality:            is the deviation significant enough to report?
 
-Five interchangeable baseline methods are supported for the Extreme
+Six interchangeable baseline methods are supported for the Extreme
 channel (selectable per run): rolling Bollinger/Z-score, EWMA, percentile/
-quantile, IQR fences, and MAD/robust Z-score. The Change channel always
+quantile, IQR fences, MAD/robust Z-score, and the same-time (schedule-aware)
+baseline, which compares each reading with the same weekday and time of day
+in the previous weeks so regular start-ups and setbacks are not flagged. The Change channel always
 uses its own standardized Rate-of-Change (Z_ROC) baseline, independent of
 whichever Extreme method is selected, per the framework's requirement
 that the two channels stay analytically separate.
@@ -17,6 +19,7 @@ that the two channels stay analytically separate.
 from __future__ import annotations
 from dataclasses import dataclass, field
 import math
+import warnings
 import pandas as pd
 import numpy as np
 
@@ -27,7 +30,7 @@ import numpy as np
 
 @dataclass
 class ExtremeParams:
-    baseline_method: str = "bollinger"   # bollinger | ewma | percentile | iqr | mad
+    baseline_method: str = "bollinger"   # bollinger | ewma | percentile | iqr | mad | sametime
     window: int = 20                     # W: rolling lookback for MA/sigma
     ewma_alpha: float = 0.3              # alpha for EWMA baseline
     k_e: float = 2.0                     # extreme entry threshold (std devs)
@@ -39,6 +42,8 @@ class ExtremeParams:
     percentile_p: float = 0.01           # p for percentile method (uses p and 1-p)
     k_iqr: float = 1.5                   # IQR fence multiplier
     max_gap_minutes: float = 30.0        # remove a reading that comes longer than this after the previous one (0 = off)
+    same_time_weeks: int = 4             # sametime: previous weeks compared (same weekday and time of day)
+    same_time_spread_days: float = 7.0   # sametime: days of residuals used for the spread
 
 
 @dataclass
@@ -66,6 +71,59 @@ def _rolling_mad(series: pd.Series, window: int) -> pd.Series:
         med = np.median(x)
         return np.median(np.abs(x - med))
     return series.rolling(window, min_periods=2).apply(mad, raw=True)
+
+
+SAME_TIME_MIN_REFS = 2      # at least 2 of the previous weeks must have a reading at that time
+MAD_TO_SD = 1.4826          # median absolute deviation -> standard deviation (normal data)
+
+
+def same_time_parts(timestamps, values, weeks: int = 4, spread_days: float = 7.0):
+    """Same-time (schedule-aware) baseline.
+
+    centre  = median of the readings at the same weekday and time of day in each of
+              the previous `weeks` weeks (the reading nearest to t - k weeks, within
+              half the normal reading interval); needs SAME_TIME_MIN_REFS of them.
+    spread  = 1.4826 x the median |reading - centre| over the last `spread_days`
+              days (time window, right-closed, including the reading itself);
+              needs one day of residuals (at least 3).
+    Returns (centre, spread, step_minutes) as numpy arrays in the input order."""
+    t = pd.to_datetime(pd.Series(list(timestamps)), errors="coerce")
+    if getattr(t.dt, "tz", None) is not None:
+        t = t.dt.tz_localize(None)
+    if t.isna().all() or pd.api.types.is_numeric_dtype(pd.Series(list(timestamps))):
+        raise ValueError("The same-time baseline needs a time column.")
+    v = np.asarray(values, float)
+    n = len(v)
+    order = np.argsort(t.to_numpy("datetime64[ns]"), kind="stable")
+    ts = t.to_numpy("datetime64[ns]")[order]
+    vs = v[order]
+    d = np.diff(ts).astype("timedelta64[s]").astype(float) / 60.0
+    d = d[np.isfinite(d) & (d > 0)]
+    step = float(np.median(d)) if len(d) else 1440.0
+    tol = pd.Timedelta(minutes=max(step / 2.0, 0.5))
+    ok = ~pd.isna(ts) & np.isfinite(vs)
+    ref = pd.DataFrame({"t": ts[ok], "rv": vs[ok]})
+    refs = np.full((n, max(int(weeks), 1)), np.nan)
+    for k in range(1, max(int(weeks), 1) + 1):
+        q = pd.DataFrame({"t": ts - np.timedelta64(7 * k, "D"), "i": np.arange(n)})
+        q = q[~pd.isna(q["t"])]
+        m = pd.merge_asof(q.sort_values("t"), ref, on="t", direction="nearest", tolerance=tol)
+        refs[m["i"].to_numpy(), k - 1] = m["rv"].to_numpy(float)
+    cnt = np.isfinite(refs).sum(axis=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)       # all-NaN rows -> NaN
+        centre_s = np.where(cnt >= SAME_TIME_MIN_REFS, np.nanmedian(refs, axis=1), np.nan)
+    resid = np.abs(vs - centre_s)
+    per_day = 1440.0 / step if step > 0 else 1.0
+    minp = int(max(3, round(per_day)))
+    spread_s = np.full(n, np.nan)
+    good = ~pd.isna(ts)
+    rs = pd.Series(resid[good], index=pd.DatetimeIndex(ts[good]))
+    spread_s[good] = rs.rolling(pd.Timedelta(days=spread_days), min_periods=minp).median().to_numpy(float)
+    spread_s = MAD_TO_SD * spread_s
+    centre = np.empty(n); spread = np.empty(n)
+    centre[order] = centre_s; spread[order] = spread_s
+    return centre, spread, step
 
 
 def compute_baseline(x: pd.Series, params: ExtremeParams):
@@ -123,6 +181,17 @@ def compute_baseline(x: pd.Series, params: ExtremeParams):
         z = (x - overall_mean) / overall_std if overall_std else x * 0
         return pd.Series(overall_mean, index=x.index), pd.Series(overall_std, index=x.index), upper, lower, z
 
+    if method == "sametime":
+        centre, spread, _ = same_time_parts(x.index, x.to_numpy(float),
+                                            params.same_time_weeks, params.same_time_spread_days)
+        ma = pd.Series(centre, index=x.index)
+        sigma = pd.Series(spread, index=x.index)
+        safe = sigma.replace(0, np.nan)
+        z = (x - ma) / safe
+        upper = ma + params.k_e * safe
+        lower = ma - params.k_e * safe
+        return ma, sigma, upper, lower, z
+
     raise ValueError(f"Unknown baseline_method: {method}")
 
 
@@ -176,10 +245,22 @@ def persistence_state_machine(z: pd.Series, extreme_flag: pd.Series, params: Ext
     event_zs: list[float] = []
     exit_streak = 0
     event_start_idx = None
+    # running sum / count of the finite |Z| in the event (= np.nanmean(np.abs(event_zs)),
+    # without re-adding the whole event at every reading)
+    abs_sum, abs_n = 0.0, 0
 
     z_vals = z.to_numpy()
     trigger = extreme_flag.to_numpy()
     idx = z.index
+    idx_list = list(idx)            # plain list: fast lookups inside the loop
+
+    def _add(v):
+        nonlocal abs_sum, abs_n
+        if not math.isnan(v):
+            abs_sum += abs(v); abs_n += 1
+
+    def _mean():
+        return abs_sum / abs_n if abs_n else np.nan
 
     for i in range(n):
         zi = z_vals[i]
@@ -191,6 +272,8 @@ def persistence_state_machine(z: pd.Series, extreme_flag: pd.Series, params: Ext
                 in_event = True
                 persistence = 1
                 event_zs = [zi]
+                abs_sum, abs_n = 0.0, 0
+                _add(zi)
                 event_start_idx = i
                 exit_streak = 0
                 states[i] = "Extreme triggered"
@@ -202,7 +285,8 @@ def persistence_state_machine(z: pd.Series, extreme_flag: pd.Series, params: Ext
                 exit_streak = 0
                 persistence += 1
                 event_zs.append(zi)
-                mean_abs_z = float(np.nanmean(np.abs(event_zs)))
+                _add(zi)
+                mean_abs_z = _mean()
                 if persistence >= params.n_m and mean_abs_z >= params.k_m:
                     states[i] = "Confirmed/Materialized Shift"
                 elif persistence >= params.n_p:
@@ -213,21 +297,23 @@ def persistence_state_machine(z: pd.Series, extreme_flag: pd.Series, params: Ext
                 exit_streak += 1
                 if exit_streak >= params.n_exit:
                     states[i] = "Persistence ends"
-                    event_ends[event_start_idx] = idx[i]
+                    event_ends[event_start_idx] = idx_list[i]
                     in_event = False
                     persistence = 0
                     event_zs = []
+                    abs_sum, abs_n = 0.0, 0
                     event_start_idx = None
                 else:
                     # still within tolerance, treat as still-persistent (noise tolerance)
                     persistence += 1
                     event_zs.append(zi)
+                    _add(zi)
                     states[i] = "Persistent" if persistence >= params.n_p else "Extreme/elevated"
 
         persistence_counts[i] = persistence
         if event_start_idx is not None:
-            event_starts[i] = idx[event_start_idx]
-            mean_z_event[i] = float(np.nanmean(np.abs(event_zs))) if event_zs else np.nan
+            event_starts[i] = idx_list[event_start_idx]
+            mean_z_event[i] = _mean() if event_zs else np.nan
 
     return pd.DataFrame({
         "State": states,
@@ -337,11 +423,74 @@ class AnalysisResult:
     gap_minutes: np.ndarray | None = None   # minutes since the previous reading in the file
 
 
+# ------------------------------------------------------------------ result cache
+# The reports, due diligence, evaluation and trends all re-run the same analysis
+# with the same data and settings. The last few results are kept in memory, keyed
+# by a fingerprint of the readings and every setting; callers get their own copy.
+import copy as _copy
+import hashlib as _hashlib
+import threading as _threading
+from collections import OrderedDict as _OrderedDict
+
+_RESULT_CACHE: "_OrderedDict[str, AnalysisResult]" = _OrderedDict()
+_RESULT_LOCK = _threading.Lock()
+RESULT_CACHE_SIZE = 6
+
+
+def _fingerprint(timestamps, values, ext_params, chg_params, weights, gap_times) -> str:
+    h = _hashlib.sha1()
+    for part in (timestamps, values, gap_times):
+        if part is None:
+            h.update(b"none|")
+            continue
+        try:
+            arr = np.asarray(pd.Index(part).astype("int64") if pd.api.types.is_datetime64_any_dtype(pd.Index(part))
+                             else pd.Index(part).astype(str) if pd.Index(part).dtype == object else part)
+            h.update(np.ascontiguousarray(arr).tobytes() if arr.dtype != object else "|".join(map(str, arr)).encode())
+        except Exception:  # noqa: BLE001 - unusual input: fingerprint the text
+            h.update("|".join(map(str, list(part))).encode())
+        h.update(f"|{len(part)}|".encode())
+    h.update(repr((ext_params, chg_params, weights)).encode())
+    return h.hexdigest()
+
+
+def _copy_result(r: AnalysisResult) -> AnalysisResult:
+    return AnalysisResult(table=r.table.copy(), summary=_copy.deepcopy(r.summary),
+                          keep=None if r.keep is None else r.keep.copy(),
+                          gap_minutes=None if r.gap_minutes is None else np.array(r.gap_minutes, copy=True))
+
+
+def clear_result_cache() -> None:
+    with _RESULT_LOCK:
+        _RESULT_CACHE.clear()
+
+
 def run_analysis(timestamps, values, ext_params: ExtremeParams,
                   chg_params: ChangeParams, weights: MaterialityWeights, gap_times=None) -> AnalysisResult:
     """gap_times (optional): the true UTC time of each reading (e.g. from a
     "Timestamp (UTC)" column). Gaps are then measured on it, so a daylight-saving
-    clock change in the local time is never mistaken for a gap."""
+    clock change in the local time is never mistaken for a gap.
+    Results are cached (same readings + same settings -> same result)."""
+    try:
+        key = _fingerprint(timestamps, values, ext_params, chg_params, weights, gap_times)
+    except Exception:  # noqa: BLE001
+        key = None
+    if key is not None:
+        with _RESULT_LOCK:
+            hit = _RESULT_CACHE.get(key)
+            if hit is not None:
+                _RESULT_CACHE.move_to_end(key)
+                return _copy_result(hit)
+    res = _run_analysis(timestamps, values, ext_params, chg_params, weights, gap_times)
+    if key is not None:
+        with _RESULT_LOCK:
+            _RESULT_CACHE[key] = _copy_result(res)
+            while len(_RESULT_CACHE) > RESULT_CACHE_SIZE:
+                _RESULT_CACHE.popitem(last=False)
+    return res
+
+
+def _run_analysis(timestamps, values, ext_params, chg_params, weights, gap_times=None) -> AnalysisResult:
     x = pd.Series(values, index=pd.Index(timestamps, name="Timestamp"), dtype="float64")
 
     # readings that come too long after the previous one are removed: they are

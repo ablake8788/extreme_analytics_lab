@@ -14,6 +14,7 @@ Protected View, in file previews and on phones. Charts are PNG images.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import io
 
 import numpy as np
@@ -43,7 +44,9 @@ def _fill(c):
     return PatternFill("solid", fgColor=c)
 
 
+@functools.lru_cache(maxsize=512)
 def F(sz=10, b=False, color="000000", u=None, i=False):
+    # the same font is used thousands of times: build each one once (openpyxl stores fonts by value)
     return Font(name="Arial", size=sz, bold=b, color=color, underline=u, italic=i)
 
 
@@ -180,22 +183,50 @@ def action_for(state: str) -> str:
 
 
 def find_events(d: pd.DataFrame, ivl_min: float) -> pd.DataFrame:
-    rows = []
-    sub = d[d["EventStartTime"].notna()]
-    for _, g in sub.groupby("EventStartTime", sort=True):
-        st = max(g["State"], key=lambda s: STATE_RANK.get(s, 0))
-        dirs = g["ExtremeDirection"][g["ExtremeDirection"] != "none"]
-        dr = dirs.mode().iloc[0] if len(dirs) else "none"
-        peak = g["Value"].min() if dr == "lower" else g["Value"].max()
-        t0, t1 = g["Timestamp"].min(), g["Timestamp"].max()
-        mz = g["MeanZ_event"].dropna()
-        rows.append(dict(start=t0, end=t1, hours=(t1 - t0).total_seconds() / 3600 + ivl_min / 60, dir=dr,
-                         peak=float(peak), maxz=float(g["ZScore"].abs().max()) if g["ZScore"].notna().any() else None,
-                         meanz=float(mz.iloc[-1]) if len(mz) else None, state=st,
-                         score=float(g["MaterialityScore"].max()) if g["MaterialityScore"].notna().any() else 0.0,
-                         dn=g["Day/Night"].iloc[0], mk=int(g["MK"].iloc[0]), row=int(g.index[0]) + DATA_ROW0))
+    """One row per event (readings sharing an EventStartTime), computed per column
+    with groupby instead of a Python loop over the events (same result)."""
     cols = ["start", "end", "hours", "dir", "peak", "maxz", "meanz", "state", "score", "dn", "mk", "row"]
-    return pd.DataFrame(rows, columns=cols)
+    sub = d[d["EventStartTime"].notna()]
+    if not len(sub):
+        return pd.DataFrame([], columns=cols)
+    key = sub["EventStartTime"]
+    g = sub.groupby(key, sort=True)
+    # strongest state (first one of the highest rank, as max() returns)
+    rank = sub["State"].map(lambda s_: STATE_RANK.get(s_, 0))
+    best = (pd.DataFrame({"k": key, "r": rank, "s": sub["State"], "o": np.arange(len(sub))})
+            .sort_values(["k", "r", "o"], ascending=[True, False, True]).groupby("k", sort=True)["s"].first())
+    # direction: most common non-"none" direction, ties -> alphabetical (Series.mode order)
+    dsub = sub[sub["ExtremeDirection"] != "none"]
+    if len(dsub):
+        cnt = dsub.groupby([dsub["EventStartTime"], dsub["ExtremeDirection"]]).size().reset_index(name="n")
+        cnt = cnt.sort_values(["EventStartTime", "n", "ExtremeDirection"], ascending=[True, False, True])
+        dirs = cnt.groupby("EventStartTime", sort=True)["ExtremeDirection"].first()
+    else:
+        dirs = pd.Series(dtype=object)
+    t0, t1 = g["Timestamp"].min(), g["Timestamp"].max()
+    vmin, vmax = g["Value"].min(), g["Value"].max()
+    az = sub["ZScore"].abs()
+    maxz = az.groupby(key, sort=True).max()
+    meanz = g["MeanZ_event"].last()                      # last non-missing value
+    score = g["MaterialityScore"].max()
+    first_row = pd.Series(sub.index, index=sub.index).groupby(key.values, sort=True).first()   # label of each event's first reading
+    out = []
+    keys = t0.index
+    fdn = sub.loc[first_row.reindex(keys).to_numpy(), "Day/Night"].to_numpy()
+    fmk = sub.loc[first_row.reindex(keys).to_numpy(), "MK"].to_numpy()
+    for i, k in enumerate(keys):
+        dr = dirs.get(k, "none") if len(dirs) else "none"
+        a0, a1 = t0[k], t1[k]
+        mz = maxz.get(k, np.nan)
+        me = meanz.get(k, np.nan)
+        sc = score.get(k, np.nan)
+        out.append(dict(start=a0, end=a1, hours=(a1 - a0).total_seconds() / 3600 + ivl_min / 60, dir=dr,
+                        peak=float(vmin[k] if dr == "lower" else vmax[k]),
+                        maxz=float(mz) if pd.notna(mz) else None,
+                        meanz=float(me) if pd.notna(me) else None, state=best[k],
+                        score=float(sc) if pd.notna(sc) else 0.0,
+                        dn=fdn[i], mk=int(fmk[i]), row=int(first_row[k]) + DATA_ROW0))
+    return pd.DataFrame(out, columns=cols)
 
 
 def find_gaps(d: pd.DataFrame, ivl_min: float) -> pd.DataFrame:
@@ -556,6 +587,53 @@ def build_xlsx_report(raw: pd.DataFrame, facts: dict | None, text, location: str
         r += int(h / 20) + 4
     wdb.sheet_view.showGridLines = False
 
+    # ---------------- Trends (trend_insights.py)
+    tr = (facts or {}).get("trends") or {}
+    if tr.get("available"):
+        wt = wb.create_sheet("Trends")
+        daily = tr.get("daily_data")
+        cols = (["month", "average", "stuck_hours", "missing_hours", "extreme_pct", "same_time_flag_pct"] if daily else
+                ["month", "average", "daytime", "night", "daily_swing", "swings_per_day", "large_jumps_per_day",
+                 "stuck_hours", "missing_hours", "extreme_pct", "same_time_flag_pct"])
+        heads = {"month": "Month", "average": "Average", "daytime": "Daytime (12-18)", "night": "Night (23-07)",
+                 "daily_swing": "Daily swing", "swings_per_day": "Up/down swings per day", "large_jumps_per_day": "Large jumps per day",
+                 "stuck_hours": "Stuck hours", "missing_hours": "Missing hours", "extreme_pct": "Extreme %",
+                 "same_time_flag_pct": "Stands out vs same time (%)"}
+        for col, w in zip("ABCDEFGHIJKLM", [3.6, 12] + [14] * 11):
+            wt.column_dimensions[col].width = w
+        title_bar(wt, "Trends, forecast and early warnings", f"Report generated: {gen}", len(cols) + 1)
+        put(wt, "B5", "< Back to summary worksheet", link=link_to("Summary"))
+        r = 7
+        put(wt, f"B{r}", "Signals", F(11, True)); r += 1
+        sig = tr.get("signals") or []
+        if not sig:
+            put(wt, f"B{r}", "No trend changes, stuck or missing data or early warnings were found.", F()); r += 1
+        for x in sig:
+            put(wt, f"B{r}", x["priority"], F(10, True)); put(wt, f"C{r}", x["title"], F(10, True)); put(wt, f"D{r}", x["text"], F())
+            r += 1
+        r += 1
+        put(wt, f"B{r}", "Monthly figures", F(11, True)); r += 1
+        header_row(wt, r, 2, [heads[c] for c in cols], dark=False)
+        wt.row_dimensions[r].height = 30
+        for row in tr.get("monthly", []):
+            r += 1
+            for i, c in enumerate(cols, 2):
+                cell = wt.cell(row=r, column=i, value=_clean(row.get(c)))
+                cell.font = F(); cell.border = BOX
+        r += 2
+        fc = tr.get("forecast") or {}
+        if fc.get("available"):
+            put(wt, f"B{r}", "Next-day expected range", F(11, True)); r += 1
+            from app.services.forecasting import describe
+            put(wt, f"B{r}", describe(fc, units) + f" Early warnings in the last 7 days: {fc['warning_runs']}.", F(10, i=True, color=NOTE))
+            r += 1
+            header_row(wt, r, 2, ["Time", "Expected", "Low", "High"], dark=False)
+            for n in fc.get("next", []):
+                r += 1
+                for i, k in enumerate(["time", "expected", "low", "high"], 2):
+                    cell = wt.cell(row=r, column=i, value=n.get(k)); cell.font = F(); cell.border = BOX
+        wt.sheet_view.showGridLines = False
+
     # ---------------- Guide
     wg = wb.create_sheet("Guide")
     title_bar(wg, "Guide", "", 12)
@@ -864,12 +942,17 @@ def build_xlsx_report(raw: pd.DataFrame, facts: dict | None, text, location: str
         wd.row_dimensions[DATA_HDR].height = 30
         out = d.reindex(columns=cols)
         date_cols = [i for i, h in enumerate(cols, 1) if h in ("Timestamp", "EventStartTime", "EventEndTime")]
-        for r_, row in enumerate(out.itertuples(index=False), DATA_ROW0):
+        # first reading with openpyxl (sets the cell formats); the rest is written by
+        # xlsx_fast after saving, with the same formats - much faster for large files
+        for r_, row in enumerate(out.head(1).itertuples(index=False), DATA_ROW0):
             for j, v in enumerate(row, 1):
                 wd.cell(row=r_, column=j, value=_clean(v))
         for j in date_cols:
-            for r_ in range(DATA_ROW0, len(out) + DATA_ROW0):
-                wd.cell(row=r_, column=j).number_format = "yyyy-mm-dd hh:mm"
+            wd.cell(row=DATA_ROW0, column=j).number_format = "yyyy-mm-dd hh:mm"
+        from app.services.xlsx_fast import FastRows
+        fast_rows = FastRows("Data", out.iloc[1:],
+                             first_row=DATA_ROW0 + 1, style_row=DATA_ROW0,
+                             date_cols={h for h in cols if h in ("Timestamp", "EventStartTime", "EventEndTime")})
         for i in range(1, len(cols) + 1):
             wd.column_dimensions[L(i)].width = 14
         wd.column_dimensions["A"].width = 18
@@ -879,4 +962,7 @@ def build_xlsx_report(raw: pd.DataFrame, facts: dict | None, text, location: str
     wb.active = 0
     buf = io.BytesIO()
     wb.save(buf)
+    if include_data:
+        from app.services.xlsx_fast import inject
+        return inject(buf.getvalue(), [fast_rows])
     return buf.getvalue()

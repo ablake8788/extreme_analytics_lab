@@ -249,10 +249,14 @@
         <button type="button" class="ar-secondary" data-act="open">${b.can_open ? `Open in ${APP[r.kind]}` : 'Open (download)'}</button>
         <button type="button" data-act="saveas">Save as...</button>
         <button type="button" class="ar-secondary" data-act="download">Download</button>
+        <button type="button" class="ar-secondary" data-act="print">Print</button>
+        <button type="button" class="ar-secondary" data-act="email" title="Email this file to people on the recipients list">Email</button>
         ${b.can_open && b.folder ? '<button type="button" class="ar-secondary" data-act="copy">Save copy to reports folder</button>' : ''}`;
       row.querySelector('[data-act=open]').onclick = () => openReport(r, false);
       row.querySelector('[data-act=saveas]').onclick = () => saveReportAs(r);
       row.querySelector('[data-act=download]').onclick = () => downloadReport(r);
+      row.querySelector('[data-act=print]').onclick = () => window.open(`/api/ai-report/print/${r.token}`, '_blank');
+      row.querySelector('[data-act=email]').onclick = () => window.TAL_email && window.TAL_email.open({ token: r.token, filename: r.filename });
       const cp = row.querySelector('[data-act=copy]');
       if (cp) cp.onclick = () => copyToFolder(r);
       addHistoryButton(row, r, b);
@@ -463,10 +467,19 @@
 
   // Put the panel inside Results, just before the Data listing. The listing is
   // created by data_listing.js, possibly after this panel, so watch for it.
+  // the Due diligence and Trends panels (due_diligence.js, insights.js) sit between
+  // this panel and the listing: the anchor is the first of them
+  const AFTER_AI = ['dueDiligencePanel', 'evaluationPanel', 'insightsPanel'];
+  function anchorOf(listing) {
+    let a = listing;
+    while (a.previousElementSibling && AFTER_AI.includes(a.previousElementSibling.id)) a = a.previousElementSibling;
+    return a;
+  }
   function placePanel() {
     const listing = document.querySelector('.dl');
     if (listing && listing.parentNode) {
-      if (root.nextElementSibling !== listing) listing.parentNode.insertBefore(root, listing);
+      const anchor = anchorOf(listing);
+      if (root.nextElementSibling !== anchor) listing.parentNode.insertBefore(root, anchor);
       return true;
     }
     if (!root.isConnected) {
@@ -478,7 +491,7 @@
       placePanel._watching = true;
       const mo = new MutationObserver(() => {
         const l = document.querySelector('.dl');
-        if (l && l.parentNode && root.nextElementSibling !== l) l.parentNode.insertBefore(root, l);
+        if (l && l.parentNode && root.nextElementSibling !== anchorOf(l)) l.parentNode.insertBefore(root, anchorOf(l));
       });
       mo.observe(document.body, { childList: true, subtree: true });
       setTimeout(() => mo.disconnect(), 15000);

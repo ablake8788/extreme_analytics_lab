@@ -9,6 +9,7 @@ import matplotlib; matplotlib.use('Agg')
 import matplotlib.pyplot as plt, matplotlib.dates as mdates
 import io
 import numpy as np, pandas as pd
+from app.services import charts3d
 BLUE,ORANGE,AQUA='#2a78d6','#eb6834','#1baf7a'
 INK,INK2,GRID,BAND,SURF='#0b0b0b','#52514e','#e6e6e6','#e3e8ef','#ffffff'
 SEQ=['#f4f8fd','#cde2fb','#9ec5f4','#6da7ec','#3987e5','#256abf','#184f95','#0d366b']
@@ -27,6 +28,10 @@ def _bars(ax,x,vals,color,fmt,labels=True):
 
 def monthly_panels(mt,path=None,unit=''):
     """Small multiples: four monthly measures, one axis each (no dual axes)."""
+    if charts3d.enabled():
+        _png3d = charts3d.run('monthly_panels', charts3d.monthly_panels, mt, unit=unit)
+        if _png3d:
+            return _png3d
     labs=mt['label']; x=np.arange(len(labs)); n=len(labs)
     fig,axs=plt.subplots(2,2,figsize=(13,6.4)); lab=n<=8
     spec=[('Extreme share','Extreme readings, share of readings',lambda v:f'{v:.0%}',BLUE,True),
@@ -45,6 +50,10 @@ def monthly_panels(mt,path=None,unit=''):
     return _fin(fig,path,'Orange bar = highest month for that measure.')
 
 def events_and_directions(mt,path=None):
+    if charts3d.enabled():
+        _png3d = charts3d.run('events_and_directions', charts3d.events_and_directions, mt)
+        if _png3d:
+            return _png3d
     labs=mt['label']; x=np.arange(len(labs)); n=len(labs)
     fig,(a1,a2)=plt.subplots(1,2,figsize=(13,3.9))
     bottom=np.zeros(n)
@@ -61,6 +70,10 @@ def events_and_directions(mt,path=None):
     fig.tight_layout(); return _fin(fig,path,'Hatched = night. Investigate = Confirmed shift, Review = Persistent, Monitor = shorter events.')
 
 def daily_overview(df,gaps,path=None,unit=''):
+    if charts3d.enabled():
+        _png3d = charts3d.run('daily_overview', charts3d.daily_overview, df, gaps, unit=unit)
+        if _png3d:
+            return _png3d
     d=df.set_index('Timestamp').Value.resample('D').agg(['mean','min','max'])
     e=df.set_index('Timestamp').resample('D').agg({'ExtremeFlag':'mean','ConfirmedShiftFlag':'sum','State':lambda s:(s=='Persistent').sum()})
     ivl=df.Timestamp.diff().dt.total_seconds().median()/3600
@@ -85,6 +98,10 @@ def daily_overview(df,gaps,path=None,unit=''):
 
 def hour_heatmap(df,path=None):
     """Share of readings flagged Extreme by hour of day and month (sequential blue)."""
+    if charts3d.enabled():
+        _png3d = charts3d.run('hour_heatmap', charts3d.hour_heatmap, df)
+        if _png3d:
+            return _png3d
     t=df.assign(h=df.Timestamp.dt.hour,m=df.Timestamp.dt.to_period('M'))
     p=t.pivot_table(index='m',columns='h',values='ExtremeFlag',aggfunc='mean')
     up=t[t.ExtremeDirection=='upper'].groupby('h').size().reindex(range(24),fill_value=0)
@@ -102,6 +119,10 @@ def hour_heatmap(df,path=None):
     fig.tight_layout(h_pad=1.4); return _fin(fig,path)
 
 def month_detail(s,gaps,path=None,title='',unit=''):
+    if charts3d.enabled():
+        _png3d = charts3d.run('month_detail', charts3d.month_detail, s, gaps, title=title, unit=unit)
+        if _png3d:
+            return _png3d
     fig,ax=plt.subplots(figsize=(14,4.4))
     t=s.Timestamp
     ax.fill_between(t,s.LowerLimit,s.UpperLimit,color=BAND,lw=0,label='Normal range (MA ± 2σ)',step=None)

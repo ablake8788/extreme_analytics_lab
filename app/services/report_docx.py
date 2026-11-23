@@ -16,6 +16,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.dates as mdates  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
+from app.services import charts3d
 import pandas as pd  # noqa: E402
 from docx import Document  # noqa: E402
 from docx.enum.text import WD_ALIGN_PARAGRAPH  # noqa: E402
@@ -175,6 +176,10 @@ class Builder:
 
 # ------------------------------------------------------------------ charts
 def _chart_daily(f, units) -> bytes:
+    if charts3d.enabled():
+        _png3d = charts3d.run('_chart_daily', charts3d.daily_cycle, f, units)
+        if _png3d:
+            return _png3d
     hourly = pd.DataFrame(f["daily_cycle"]["hourly"])
     fig, ax = plt.subplots(figsize=(10, 2.8), dpi=170)
     ax.plot(hourly["hour"], hourly["typical"], color="#2f6fed", lw=1.6, marker="o", ms=3, label="Typical (median)")
@@ -187,6 +192,10 @@ def _chart_daily(f, units) -> bytes:
 
 
 def _chart_overview(d: pd.DataFrame, f, units) -> bytes:
+    if charts3d.enabled():
+        _png3d = charts3d.run('_chart_overview', charts3d.period_overview, d, f, units)
+        if _png3d:
+            return _png3d
     prof = {h["hour"]: h["typical"] for h in f["daily_cycle"]["hourly"]}
     fig, ax = plt.subplots(figsize=(10, 3.6), dpi=170)
     for a in f["abnormalities"]:
@@ -211,6 +220,71 @@ def _chart_overview(d: pd.DataFrame, f, units) -> bytes:
     ax.set_title(f"{f['location']}: {f['period_start'][:10]} to {f['period_end'][:10]}", fontsize=10, loc="left", color="#1f2a33")
     plt.tight_layout(); buf = io.BytesIO(); plt.savefig(buf, format="png"); plt.close(fig)
     return buf.getvalue()
+
+
+# ------------------------------------------------------------------ trends
+def _trends_section(B, f: dict, c: dict, u: str) -> None:
+    """5. Trends, forecast and early warnings (trend_insights.py; wording from the AI or built-in)."""
+    t = f.get("trends") or {}
+    B.h1("5. Trends, forecast and early warnings")
+    if not t.get("available"):
+        B.p(t.get("reason") or "Trends were not calculated for this report.")
+        return
+    bullets = c.get("trends") or [x["text"] for x in t.get("signals", [])]
+    if bullets:
+        for b in bullets:
+            B.bullet(b)
+    else:
+        B.p("No trend changes, stuck or missing data or early warnings were found.")
+    rows = t.get("monthly") or []
+    if rows:
+        B.h2("Monthly figures")
+        daily = t.get("daily_data")
+        num = lambda v, n=2: "-" if v is None else (f"{v:,.0f}" if abs(v) >= 1000 else f"{v:,.{n}f}")
+        if daily:
+            head = ["Month", f"Average ({u})" if u else "Average", "Stuck h", "Missing h", "Extreme %"]
+            body = [[r["month"], num(r.get("average")), num(r.get("stuck_hours"), 1), num(r.get("missing_hours"), 1),
+                     num(r.get("extreme_pct"), 1)] for r in rows]
+            widths = [1.3, 1.4, 1.2, 1.3, 1.3]
+        else:
+            head = ["Month", "Daytime", "Night", "Daily swing", "Swings / day", "Stuck h", "Missing h", "Extreme %"]
+            body = [[r["month"], num(r.get("daytime")), num(r.get("night")), num(r.get("daily_swing")),
+                     num(r.get("swings_per_day"), 1), num(r.get("stuck_hours"), 1), num(r.get("missing_hours"), 1),
+                     num(r.get("extreme_pct"), 1)] for r in rows]
+            widths = [0.95, 0.75, 0.7, 0.85, 0.85, 0.75, 0.85, 0.8]
+        B.table(head, body, widths)
+        d = t.get("definitions", {})
+        B.p((f"Daytime {d.get('daytime')}, night {d.get('night')}; " if not daily else "")
+            + "swings / day = changes of direction per day; stuck = unchanged value for 6+ readings; "
+            "missing = gaps longer than 3 reading intervals.", size=8.5, color=MUTED, italic=True)
+    fc = t.get("forecast") or {}
+    if fc.get("available"):
+        B.h2("Next-day expected range")
+        from app.services.forecasting import describe
+        B.p(describe(fc, u) + f" Readings outside the range for {fc['min_run']} or more in a row are early warnings: "
+            f"{fc['warning_runs']} in the last 7 days.")
+        nxt = fc.get("next") or []
+        if nxt:
+            step = max(1, len(nxt) // 8)
+            B.table(["Time", f"Expected ({u})" if u else "Expected", "Low", "High"],
+                    [[n["time"], str(n["expected"]), str(n["low"]), str(n["high"])] for n in nxt[::step]], [2.2, 1.4, 1.4, 1.4])
+    rec = (t.get("health") or {}).get("recovery") or {}
+    hs = (t.get("health") or {}).get("health_score") or {}
+    if rec.get("available") or hs.get("available"):
+        B.h2("Equipment health")
+    if hs.get("available"):
+        B.p(f"Health score {hs['average_last_3']:g}/100 over the last 3 months against the same months a year earlier "
+            f"({hs['status']})" + (f"; main cause: {hs['main_cause']}" if hs.get("main_cause") else "")
+            + (f"; {hs['projection']['text']}" if hs.get("projection") else "") + ".")
+    if rec.get("available"):
+        B.p(f"Morning recovery takes a median {rec.get('median_min')} min ({rec.get('last_30_days_median_min')} min in the last 30 days), "
+            f"at {rec.get('median_rate_per_h')}{u}/h; the space was not 80% of the way to its occupied level by noon on "
+            f"{rec.get('not_recovered_pct')}% of scheduled days. Worsening health trends are listed with the signals above.")
+    st = t.get("same_time") or {}
+    if st.get("engine_extreme_pct") is not None:
+        B.p(f"Compared with the same weekday and time over the previous 4 weeks, {st['flag_pct']}% of readings stand out, "
+            f"against {st['engine_extreme_pct']}% flagged Extreme by the analysis with the selected baseline method.",
+            size=9.5)
 
 
 # ------------------------------------------------------------------ report
@@ -300,8 +374,10 @@ def build_report(df_prepared: pd.DataFrame, f: dict, text, reference_name: str |
     for b in c["volatility"]:
         B.bullet(b)
 
+    _trends_section(B, f, c, u)
+
     # 5
-    B.h1("5. Why the engine flagged what it did")
+    B.h1("6. Why the engine flagged what it did")
     comp = f.get("window_comparison") or []
     if comp:
         head = [""] + [f"Window {r['window']} (about {r['hours']} h)" + (" - in file" if r["window"] == s_in["window"] else "")
@@ -314,7 +390,7 @@ def build_report(df_prepared: pd.DataFrame, f: dict, text, reference_name: str |
     B.p(c["flags_explanation"])
 
     # 6
-    B.h1("6. Recommendations")
+    B.h1("7. Recommendations")
     B.h2("Building operations")
     for r in c["recommendations_operations"]:
         B.numbered(r.get("title", ""), r.get("text", ""))
@@ -325,7 +401,7 @@ def build_report(df_prepared: pd.DataFrame, f: dict, text, reference_name: str |
 
     # 7
     if c.get("market_review"):
-        B.h1("7. Market review: results against the reference document")
+        B.h1("8. Market review: results against the reference document")
         B.table(["Promise in the document", "Today", "After the recommended fixes"],
                 [[m.get("promise", ""), m.get("today", ""), m.get("after", "")] for m in c["market_review"]],
                 [2.1, 2.2, 2.2])

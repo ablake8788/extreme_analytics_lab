@@ -109,11 +109,100 @@ def category_columns(df: pd.DataFrame) -> list:
 # Public API (unchanged signatures)
 # --------------------------------------------------------------------------
 
+# ------------------------------------------------------------------ read cache
+# Every button (analysis, reports, due diligence, evaluation, trends) reads the
+# uploaded file again. Reading a 60,000-row Excel file takes seconds, so the last
+# few files read are kept in memory - keyed by path, size and modified time, so a
+# changed file is always read again. Callers get their own copy.
+import os as _os
+import threading as _threading
+from collections import OrderedDict as _OrderedDict
+
+_READ_CACHE: "_OrderedDict[tuple, pd.DataFrame]" = _OrderedDict()
+_READ_LOCK = _threading.Lock()
+READ_CACHE_SIZE = 4
+
+
+def _cache_key(path: str, sheet: str):
+    try:
+        st = _os.stat(path)
+    except OSError:
+        return None
+    return (_os.path.abspath(path), sheet or "", st.st_size, st.st_mtime_ns)
+
+
+def _cached(path: str, sheet: str, loader):
+    key = _cache_key(path, sheet)
+    if key is not None:
+        with _READ_LOCK:
+            df = _READ_CACHE.get(key)
+            if df is not None:
+                _READ_CACHE.move_to_end(key)
+                return df.copy()
+    df = loader()
+    if key is not None:
+        with _READ_LOCK:
+            _READ_CACHE[key] = df
+            while len(_READ_CACHE) > READ_CACHE_SIZE:
+                _READ_CACHE.popitem(last=False)
+    return df.copy()
+
+
+def clear_read_cache() -> None:
+    with _READ_LOCK:
+        _READ_CACHE.clear()
+
+
+def excel_engine() -> str:
+    """'calamine' (a fast Excel reader, 4-5x quicker than openpyxl and giving the
+    same table) when the python-calamine package is installed, else 'openpyxl'."""
+    global _ENGINE
+    if _ENGINE is None:
+        try:
+            import python_calamine  # noqa: F401
+            _ENGINE = "calamine"
+        except Exception:  # noqa: BLE001
+            _ENGINE = "openpyxl"
+    return _ENGINE
+
+
+_ENGINE = None
+
+
+def read_excel_fast(src, **kw) -> pd.DataFrame:
+    """pd.read_excel with the fast reader, falling back to openpyxl if it fails."""
+    eng = excel_engine()
+    if eng != "openpyxl":
+        try:
+            if hasattr(src, "seek"):
+                src.seek(0)
+            return pd.read_excel(src, engine=eng, **kw)
+        except Exception:  # noqa: BLE001 - unusual file: the standard reader decides
+            if hasattr(src, "seek"):
+                src.seek(0)
+    return pd.read_excel(src, engine="openpyxl", **kw)
+
+
 def read_table(path: str) -> pd.DataFrame:
+    return _cached(path, "", lambda: _read_table(path))
+
+
+def read_sheet(path: str, sheet_name: str) -> pd.DataFrame:
+    # the first sheet is what read_table reads too: share one cache entry
+    try:
+        sheets = list_sheets(path)
+    except DataLoadError:
+        sheets = []
+    if sheets and sheet_name == sheets[0]:
+        return read_table(path)
+    return _cached(path, f"sheet:{sheet_name}", lambda: _read_sheet(path, sheet_name))
+
+
+def _read_table(path: str) -> pd.DataFrame:
     lower = path.lower()
     try:
         if lower.endswith((".xlsx", ".xlsm")):
-            raw = pd.read_excel(path, engine="openpyxl")
+            raw = read_excel_fast(path)
         elif lower.endswith(".csv"):
             raw = pd.read_csv(path)
         else:
@@ -125,17 +214,32 @@ def read_table(path: str) -> pd.DataFrame:
     return normalize_layout(raw)
 
 
-def read_sheet(path: str, sheet_name: str) -> pd.DataFrame:
+def _read_sheet(path: str, sheet_name: str) -> pd.DataFrame:
     try:
-        raw = pd.read_excel(path, sheet_name=sheet_name, engine="openpyxl")
+        raw = read_excel_fast(path, sheet_name=sheet_name)
     except Exception as exc:
         raise DataLoadError(f"Could not read sheet '{sheet_name}': {exc}")
     return normalize_layout(raw)
 
 
+_SHEETS_CACHE: dict = {}
+
+
 def list_sheets(path: str) -> list:
     if not path.lower().endswith((".xlsx", ".xlsm")):
         return []
+    key = _cache_key(path, "sheets")
+    if key is not None and key in _SHEETS_CACHE:
+        return list(_SHEETS_CACHE[key])
+    names = _list_sheets(path)
+    if key is not None:
+        if len(_SHEETS_CACHE) > 32:
+            _SHEETS_CACHE.clear()
+        _SHEETS_CACHE[key] = list(names)
+    return names
+
+
+def _list_sheets(path: str) -> list:
     try:
         xl = pd.ExcelFile(path, engine="openpyxl")
         return xl.sheet_names

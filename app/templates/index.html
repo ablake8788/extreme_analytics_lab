@@ -75,6 +75,7 @@
           <option value="percentile">Percentile / Quantile</option>
           <option value="iqr">IQR fences</option>
           <option value="mad">MAD / Robust Z-score</option>
+          <option value="sametime" title="Compares each reading with the same weekday and time of day over the previous 4 weeks, so regular start-ups and setbacks are not flagged. Needs a time column and 2+ weeks of data; Window and EWMA alpha are not used.">Same weekday &amp; time (schedule-aware)</option>
         </select>
       </div>
       <div><label for="window">Window (W)</label><input type="number" id="window" value="{{ defaults.WINDOW }}" min="2"></div>
@@ -155,10 +156,15 @@
   </section>
 </main>
 <footer>Extreme &amp; Change Analytics Lab &middot; Implements the Consolidated Standardized Time-Series Analytics Framework.</footer>
+<script src="{{ url_for('static', filename='js/busy.js') }}"></script>
+<script src="{{ url_for('static', filename='js/email.js') }}"></script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
   <script src="{{ url_for('static', filename='js/xlsx_export.js') }}"></script>
   <script src="{{ url_for('static', filename='js/ai_report.js') }}"></script>
   <script src="{{ url_for('static', filename='js/stat_report.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/due_diligence.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/evaluation.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/insights.js') }}"></script>
   <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
   <script src="{{ url_for('static', filename='js/data_listing.js') }}"></script>
   <script src="{{ url_for('static', filename='js/build_badge.js') }}"></script>

@@ -32,7 +32,7 @@ window.TAL_fileBase = function (name) {
   s = s.replace(/\.[A-Za-z0-9]{2,5}$/, '')
        .replace(/\s+\d{4}-\d{2}-\d{2}\s+to\s+\d{4}-\d{2}-\d{2}(\s*\(live\))?$/i, '')     // Live system name
        .replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
-       .replace(/_(AI|report|results|chart|extreme_listing|extreme_data|extreme_chart)(_[A-Za-z0-9]+)*_\d{8}-\d{8}$/i, '');
+       .replace(/_(AI|report|results|chart|extreme_listing|extreme_data|extreme_chart|due_diligence|evaluation|trends)(_[A-Za-z0-9]+)*_\d{8}-\d{8}$/i, '');
   if (s.length > TAL_NAME_BASE_MAX) {
     let cut = s.slice(0, TAL_NAME_BASE_MAX);
     if (s[TAL_NAME_BASE_MAX] !== '_' && cut.includes('_')) cut = cut.slice(0, cut.lastIndexOf('_'));
