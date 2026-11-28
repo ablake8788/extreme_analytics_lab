@@ -76,25 +76,9 @@ def _max_gap(value) -> float:
     return v if v > 0 else 0.0
 
 
-def _load_series_and_params(data: dict):
-    """Shared by /analyze and /report: resolves the upload, reads the
-    chosen column as a series, and builds the three parameter objects from
-    the request, falling back to Config defaults. Returns
-    (timestamps, values, ext_params, chg_params, weights, filename)."""
-    token = data.get("token", "")
-    path = _resolve_path(token)
-    if not path:
-        raise DataLoadError("Unknown or expired upload. Please upload the file again.")
-
-    sheet = data.get("sheet") or ""
-    df = read_sheet(str(path), sheet) if sheet else read_table(str(path))
-    timestamps, values = extract_series(
-            df, data.get("timestamp_column") or None, data["value_column"],
-            start=data.get("date_from") or None, end=data.get("date_to") or None,
-        )
-    if len(values) < 5:
-        raise DataLoadError("Need at least 5 numeric rows to run this analysis.")
-
+def params_from(data: dict):
+    """The three parameter objects from an analyze payload (missing values: Config defaults).
+    Also used by the History tab to rebuild a saved run's report with its own settings."""
     ext_params = ExtremeParams(
         baseline_method=data.get("baseline_method", "bollinger"),
         window=int(data.get("window", Config.WINDOW)),
@@ -121,6 +105,29 @@ def _load_series_and_params(data: dict):
         w_duration=float(data.get("w_duration", Config.W_DURATION)),
         w_frequency=float(data.get("w_frequency", Config.W_FREQUENCY)),
     )
+    return ext_params, chg_params, weights
+
+
+def _load_series_and_params(data: dict):
+    """Shared by /analyze and /report: resolves the upload, reads the
+    chosen column as a series, and builds the three parameter objects from
+    the request, falling back to Config defaults. Returns
+    (timestamps, values, ext_params, chg_params, weights, filename)."""
+    token = data.get("token", "")
+    path = _resolve_path(token)
+    if not path:
+        raise DataLoadError("Unknown or expired upload. Please upload the file again.")
+
+    sheet = data.get("sheet") or ""
+    df = read_sheet(str(path), sheet) if sheet else read_table(str(path))
+    timestamps, values = extract_series(
+            df, data.get("timestamp_column") or None, data["value_column"],
+            start=data.get("date_from") or None, end=data.get("date_to") or None,
+        )
+    if len(values) < 5:
+        raise DataLoadError("Need at least 5 numeric rows to run this analysis.")
+
+    ext_params, chg_params, weights = params_from(data)
 
     return timestamps, values, ext_params, chg_params, weights, os.path.basename(str(path))
 

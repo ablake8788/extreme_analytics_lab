@@ -270,7 +270,7 @@ body .cx .cx-bar, body .dl .dl-bar {
 }
 body .cx button, body .dl button {
   height: 30px; padding: 0 11px; font-weight: 500; font-size: 13px;
-  background: #fff; color: var(--ti-text); border: 1px solid var(--ti-line); border-radius: 5px;
+  background: var(--ti-btn-soft, #f1f3f5); color: var(--ti-text); border: 1px solid var(--ti-line); border-radius: 5px;
 }
 body .cx button:hover, body .dl button:hover { background: var(--ti-signal-soft); border-color: #bcd0f7; }
 body .cx button.cx-accent, body .dl .dl-seg button.on { background: var(--ti-signal); border-color: var(--ti-signal); color: #fff; }
@@ -315,3 +315,23 @@ body > footer {
   .ti-mark { display: none; }
   body > header > div { grid-template-columns: 1fr; }
 }
+
+/* ------------------------------------------------------------ plain buttons: very light gray, not white */
+:root { --ti-btn-soft: #f1f3f5; --ti-btn-soft-line: #cdd5dd; --ti-btn-soft-hover: #e4ebf5; }
+body .cx button, body .dl button,
+body .ar-panel button.ar-secondary, body .dd-panel button.dd-secondary, body .ev-panel button.ev-secondary,
+body .in-panel button.in-secondary, body .sr-files button.sr-secondary, body main button.secondary,
+body .em-box .em-cancel {
+  background: var(--ti-btn-soft); border-color: var(--ti-btn-soft-line); color: var(--ti-text, #1f2a33);
+}
+body .cx button:hover, body .dl button:hover,
+body .ar-panel button.ar-secondary:hover, body .dd-panel button.dd-secondary:hover, body .ev-panel button.ev-secondary:hover,
+body .in-panel button.in-secondary:hover, body .sr-files button.sr-secondary:hover, body main button.secondary:hover,
+body .em-box .em-cancel:hover {
+  background: var(--ti-btn-soft-hover); border-color: #bcd0f7; filter: none;
+}
+/* blue (main action) buttons and the On/selected buttons keep their colour */
+body .cx button.cx-accent, body .dl .dl-seg button.on { background: var(--ti-signal); border-color: var(--ti-signal); color: #fff; }
+body .cx .cx-menu button { background: transparent; border-color: transparent; }
+body .cx .cx-menu button:hover { background: var(--ti-btn-soft-hover); }
+body .dl .dl-card .dl-st { background: none; border: none; }

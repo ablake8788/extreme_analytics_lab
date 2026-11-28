@@ -114,7 +114,8 @@
           <button data-dl="last" title="Last page">&#x23ED;</button>
         </div>
         <div class="dl-group"><span class="dl-lbl">Go to date</span><input type="text" data-dl="find" placeholder="2026-01-15 08:00"><button data-dl="go">Go</button></div>
-        <div class="dl-group"><button data-dl="csv" title="Save the filtered rows as an Excel file">Export filtered (Excel)</button></div>
+        <div class="dl-group"><button data-dl="csv" title="Save the filtered rows as an Excel file">Export filtered (Excel)</button>
+          <button data-dl="email" title="Email the filtered rows as an Excel file">Email</button></div>
       </div>
       <div class="dl-wrap"><table><thead data-dl="head"></thead><tbody data-dl="body"></tbody></table></div>
       <div class="dl-foot"><span data-dl="count"></span>
@@ -129,7 +130,11 @@
     $q('[data-dl=state]').onchange = (e) => { S.stateFilter = e.target.value; applyFilters(); };
     $q('[data-dl=go]').onclick = findDate;
     $q('[data-dl=find]').onkeydown = (e) => { if (e.key === 'Enter') findDate(); };
-    $q('[data-dl=csv]').onclick = exportCsv;
+    $q('[data-dl=csv]').onclick = () => exportCsv(false);
+    $q('[data-dl=email]').onclick = () => {
+      if (!window.TAL_email) return;              // email.js not loaded
+      exportCsv(true);
+    };
     $q('[data-dl=orig]').onclick = (e) => {
       if (!origWrap) return;
       const hidden = origWrap.style.display === 'none';
@@ -309,7 +314,7 @@
     if (tr) { tr.style.outline = '2px solid #2f6fed'; tr.scrollIntoView({ block: 'center' }); }
   }
 
-  async function exportCsv() {   // saves an Excel workbook (.xlsx) - name kept for the button wiring
+  async function exportCsv(toEmail) {   // saves an Excel workbook (.xlsx) - name kept for the button wiring
     if (!S.filtered.length) return;
     const first = S.rows[0];
     const keys = Object.keys(first);
@@ -350,7 +355,7 @@
     const kind = ['extreme_listing', tag, stateTag].filter(Boolean).join('_').replace(/[^A-Za-z0-9_-]+/g, '_');
     const name = window.TAL_fileName ? window.TAL_fileName(kind, out, 'xlsx')   // <source>_extreme_listing_<dates>.xlsx
                                      : kind + '.xlsx';
-    const btn = $q('[data-dl=csv]');
+    const btn = $q(toEmail ? '[data-dl=email]' : '[data-dl=csv]');
     const label = btn.textContent;
     btn.disabled = true; btn.textContent = 'Creating Excel file...';
     let blob;
@@ -365,6 +370,7 @@
     } finally {
       btn.disabled = false; btn.textContent = label;
     }
+    if (toEmail) { window.TAL_email.open({ blob, filename: name }); return; }
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();

@@ -89,6 +89,12 @@
       .cx button:hover { background: #eef3fb; }
       .cx button:disabled { opacity: .4; cursor: default; }
       .cx button.cx-accent { background: #2f6fed; border-color: #2f6fed; color: #fff; }
+      .cx-mail { position: relative; display: inline-flex; }
+      .cx-menu { position: absolute; top: calc(100% + 4px); right: 0; z-index: 50; display: flex; flex-direction: column; gap: 2px; min-width: 170px;
+        padding: 5px; background: #fff; border: 1px solid #d7e0ea; border-radius: 8px; box-shadow: 0 8px 24px rgba(20,30,40,.16); }
+      .cx-menu[hidden] { display: none; }
+      .cx .cx-menu button { text-align: left; border-color: transparent; background: transparent; height: auto; padding: 6px 10px; white-space: nowrap; }
+      .cx .cx-menu button:hover { background: #eef3fb; border-color: transparent; }
       .cx select, .cx input[type=number] { border: 1px solid #d7e0ea; border-radius: 7px; padding: 3px 6px; font-size: 13px; width: auto; min-width: 0; }
       .cx input[type=number] { width: 64px; }
       .cx label.cx-chk { display: inline-flex; align-items: center; gap: 4px; margin: 0; font-size: 13px; color: #16232e; cursor: pointer; }
@@ -154,6 +160,16 @@
           <button data-cx="saveview3d" title="Save what is on screen now as a 3D PNG image">View 3D (PNG)</button>
           <button data-cx="savepage3d" title="Save the whole current page as a 3D PNG image">Full page 3D (PNG)</button>
           <button data-cx="savecsv" title="Save the readings on the current page as an Excel file">Data (Excel)</button>
+          <span class="cx-mail">
+            <button data-cx="email" title="Email one of these files" aria-haspopup="menu" aria-expanded="false">Email &#x25BE;</button>
+            <span class="cx-menu" role="menu" hidden>
+              <button role="menuitem" data-em-cx="saveview">View (PNG)</button>
+              <button role="menuitem" data-em-cx="savepage">Full page (PNG)</button>
+              <button role="menuitem" data-em-cx="saveview3d">View 3D (PNG)</button>
+              <button role="menuitem" data-em-cx="savepage3d">Full page 3D (PNG)</button>
+              <button role="menuitem" data-em-cx="savecsv">Data (Excel)</button>
+            </span>
+          </span>
         </div>
       </div>
       <div class="cx-frame">
@@ -201,11 +217,30 @@
     root.querySelectorAll('[data-show]').forEach((cb) => {
       cb.onchange = () => { S.show[cb.dataset.show] = cb.checked; render(false); };
     });
-    q('[data-cx=saveview]').onclick = () => saveImage(false);
-    q('[data-cx=savepage]').onclick = () => saveImage(true);
-    q('[data-cx=saveview3d]').onclick = (e) => saveImage3D(false, e.currentTarget);
-    q('[data-cx=savepage3d]').onclick = (e) => saveImage3D(true, e.currentTarget);
-    q('[data-cx=savecsv]').onclick = saveCsv;
+    q('[data-cx=saveview]').onclick = () => { emailNext = 0; saveImage(false); };
+    q('[data-cx=savepage]').onclick = () => { emailNext = 0; saveImage(true); };
+    q('[data-cx=saveview3d]').onclick = (e) => { emailNext = 0; saveImage3D(false, e.currentTarget); };
+    q('[data-cx=savepage3d]').onclick = (e) => { emailNext = 0; saveImage3D(true, e.currentTarget); };
+    q('[data-cx=savecsv]').onclick = () => { emailNext = 0; saveCsv(); };
+    // Email: make the chosen file, then open the Email window instead of downloading it
+    const mailBtn = q('[data-cx=email]'), menu = q('.cx-menu');
+    const showMenu = (on) => { menu.hidden = !on; mailBtn.setAttribute('aria-expanded', String(on)); };
+    mailBtn.onclick = (e) => { e.stopPropagation(); showMenu(menu.hidden); };
+    document.addEventListener('click', (e) => { if (!menu.hidden && !menu.contains(e.target)) showMenu(false); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !menu.hidden) showMenu(false); });
+    menu.querySelectorAll('[data-em-cx]').forEach((b) => {
+      b.onclick = () => {
+        showMenu(false);
+        if (!window.TAL_email) { flash('Email is not available - reload the page.'); return; }
+        emailNext = Date.now();
+        const kind = b.dataset.emCx;
+        if (kind === 'saveview') saveImage(false);
+        else if (kind === 'savepage') saveImage(true);
+        else if (kind === 'saveview3d') saveImage3D(false, mailBtn);
+        else if (kind === 'savepage3d') saveImage3D(true, mailBtn);
+        else saveCsv();
+      };
+    });
     q('[data-cx=nextx]').onclick = () => jumpExtreme(+1);
     q('[data-cx=prevx]').onclick = () => jumpExtreme(-1);
     q('[data-cx=orig]').onclick = (e) => {
@@ -527,7 +562,11 @@
   function stamp(t) {
     return String(t || '').replace('T', ' ').slice(0, 16).replace(/[-: ]/g, '').replace(/^(\d{8})(\d{4})$/, '$1-$2');
   }
+  let emailNext = 0;   // time the Email menu was used: the next file goes to the Email window
   function download(blob, name) {
+    download.emailed = !!(emailNext && Date.now() - emailNext < 120000 && window.TAL_email);
+    emailNext = 0;
+    if (download.emailed) { window.TAL_email.open({ blob, filename: name }); return; }
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url; a.download = name;
@@ -621,7 +660,7 @@
     out.toBlob((blob) => {
       if (!blob) { flash('Could not create the image - try fewer points per page.'); return; }
       download(blob, name);
-      flash(`Saved ${name}` + (scale < 1 ? ' (scaled down to fit)' : ''));
+      flash(`${download.emailed ? 'Ready to email' : 'Saved'} ${name}` + (scale < 1 ? ' (scaled down to fit)' : ''));
     }, 'image/png');
   }
 
@@ -669,7 +708,7 @@
         flash(msg); return;
       }
       download(await res.blob(), name);
-      flash(`Saved ${name}` + (rows.length < i1 - i0 + 1 ? ' (thinned to fit; every extreme kept)' : ''));
+      flash(`${download.emailed ? 'Ready to email' : 'Saved'} ${name}` + (rows.length < i1 - i0 + 1 ? ' (thinned to fit; every extreme kept)' : ''));
     } catch (e) {
       flash('Could not create the 3D image - is the app still running?');
     } finally {
@@ -694,7 +733,7 @@
         ['Exported', new Date().toLocaleString()], ['Series', seriesName()], ['Page', String(S.page + 1)],
         ['Readings', data.length], ['From', String(first.Timestamp)], ['To', String(last.Timestamp)]] });
       download(blob, name);
-      flash(`Saved ${name}`);
+      flash(`${download.emailed ? 'Ready to email' : 'Saved'} ${name}`);
     } catch (e) {
       flash('Could not create the Excel file: ' + (e.message || e));
     }
