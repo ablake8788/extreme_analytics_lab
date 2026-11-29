@@ -4,13 +4,67 @@ import math
 import pandas as pd
 from flask import Blueprint, request, jsonify
 from app.config import Config
-from app.services.data_loader import read_table, read_sheet, list_sheets, column_names, extract_series, DataLoadError
+from app.services.data_loader import read_table, read_sheet, list_sheets, column_names, extract_series, DataLoadError, group_values, group_combos
 from app.services.data_loader import last_meta, last_extras, set_extras
 from app.services import history_writer
 import numpy as np
 from app.services.extreme_change_engine import (
     ExtremeParams, ChangeParams, MaterialityWeights, run_analysis,
 )
+from app.services.extreme_change_engine import run_grouped_analysis as _run_grouped
+from app.services.data_loader import last_series_groups as _last_series_groups
+
+_engine_run_analysis = run_analysis
+
+
+def run_analysis(timestamps, values, ext_params, chg_params, weights, gap_times=None):
+    """The engine's run_analysis - with "All sites" chosen at step 2, each site is analysed
+    on its own (see data_loader.extract_series / engine.run_grouped_analysis).
+    Files with Site / SensorID columns: the result also says which site and sensor each
+    block of rows is (summary["series"], table.attrs["series_groups"]) for the charts."""
+    groups = _last_series_groups()
+    if groups and len(groups) == len(values) and len(set(groups)) > 1:
+        res = _run_grouped(timestamps, values, groups, ext_params, chg_params, weights, gap_times=gap_times)
+    else:
+        res = _engine_run_analysis(timestamps, values, ext_params, chg_params, weights, gap_times=gap_times)
+    try:
+        _attach_series(res, len(values), groups)
+    except Exception:   # never break an analysis for the chart labels
+        pass
+    return res
+
+
+def _attach_series(res, n, groups):
+    from app.services import data_loader as _dl
+    ex = _dl.last_extras() or {}
+    id_col = next((c for c in ex if _dl._norm(c) in _dl.ID_NAMES and len(ex[c]) == n), None)
+    site_cols = [c for c in ex if _dl._norm(c) in _dl.GROUP_NAMES and len(ex[c]) == n]
+    if not id_col and not site_cols:
+        return
+    several = bool(groups) and len(groups) == n and len(set(groups)) > 1
+    blocks, a = [], 0
+    for i in range(1, n + 1):
+        if i == n or (several and groups[i] != groups[a]):
+            blocks.append((a, i))
+            a = i
+    per = res.summary.get("groups") if several else None
+    series = []
+    for k, (a, b) in enumerate(blocks):
+        if several:
+            label = groups[a]
+        else:
+            label = " - ".join(dict.fromkeys(str(v) for c in site_cols for v in {x for x in ex[c][a:b] if x}))
+        ids = sorted({str(v) for v in (ex[id_col][a:b] if id_col else []) if v not in (None, "")})
+        sensor = ids[0] if len(ids) == 1 else (f"{len(ids)} sensor IDs" if ids else "")
+        rows = per[k]["row_count"] if per else len(res.table)
+        extreme = per[k]["extreme_periods"] if per else res.summary.get("extreme_periods", 0)
+        series.append({"group": label, "sensor_id": sensor, "row_count": int(rows), "extreme_periods": int(extreme)})
+        if per:
+            per[k]["sensor_id"] = sensor
+    res.summary["series"] = series
+    res.table.attrs["series_groups"] = series
+
+
 from app.services.report_generator import (
     chart_png_base64, generate_markdown_report,
 )
@@ -51,6 +105,8 @@ def upload():
         "sheets": sheets,
         "columns": columns,
         "row_count": len(df),
+        "groups": group_values(df),     # Site / SensorCategory dropdowns at step 2 (files with several)
+        "group_combos": group_combos(df),
     })
 
 
@@ -65,7 +121,21 @@ def columns():
         df = read_sheet(str(path), sheet) if sheet else read_table(str(path))
     except DataLoadError as exc:
         return jsonify({"error": str(exc)}), 400
-    return jsonify({"columns": column_names(df)})
+    return jsonify({"columns": column_names(df), "groups": group_values(df), "group_combos": group_combos(df)})
+
+
+@api_bp.get("/groups")
+def groups():
+    """Site / SensorCategory values of the file (for the step 2 dropdowns)."""
+    path = _resolve_path(request.args.get("token", ""))
+    if not path:
+        return jsonify({"error": "Unknown or expired upload. Please upload the file again."}), 400
+    sheet = request.args.get("sheet", "")
+    try:
+        df = read_sheet(str(path), sheet) if sheet else read_table(str(path))
+    except DataLoadError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"groups": group_values(df), "group_combos": group_combos(df)})
 
 
 def _max_gap(value) -> float:
@@ -123,6 +193,7 @@ def _load_series_and_params(data: dict):
     timestamps, values = extract_series(
             df, data.get("timestamp_column") or None, data["value_column"],
             start=data.get("date_from") or None, end=data.get("date_to") or None,
+            filters=data.get("filters") or None,
         )
     if len(values) < 5:
         raise DataLoadError("Need at least 5 numeric rows to run this analysis.")
@@ -397,7 +468,11 @@ def time_range_route():
         return _tp_jsonify({"error": "Unknown or expired upload. Please upload the file again."}), 400
     try:
         df = _tp_read_sheet(str(path), sheet) if sheet else _tp_read_table(str(path))
-        first, last, count = _tp_time_range(df, ts_col)
+        try:
+            filters = __import__('json').loads(_tp_request.args.get("filters") or "null")
+        except ValueError:
+            filters = None
+        first, last, count = _tp_time_range(df, ts_col, filters if isinstance(filters, dict) else None)
     except _TpDataLoadError as exc:
         return _tp_jsonify({"error": str(exc)}), 400
     fmt = "%Y-%m-%dT%H:%M:%S"
@@ -414,6 +489,7 @@ def time_range_route():
 import json as _dl_json
 from flask import request as _dl_request
 from app.services.data_loader import last_extras as _dl_last_extras, reset_extras as _dl_reset_extras
+from app.services.data_loader import last_categories as _dl_last_categories
 
 
 @api_bp.before_request
@@ -440,7 +516,10 @@ def _dl_add_category_columns(response):
             if isinstance(row, dict):
                 for name, values in cols.items():
                     row[name] = values[i]
-        data["category_columns"] = list(cols)
+        cats = set(_dl_last_categories())
+        data["category_columns"] = [c for c in cols if c in cats]        # filter buttons (Day/Night, ...)
+        data["info_columns"] = [c for c in cols if c not in cats]        # shown only (Site, SensorCategory, SensorID)
+        data["listing_columns"] = list(cols)                              # both, in the file's order
         response.set_data(_dl_json.dumps(data))
     except Exception:
         pass  # never break the analysis because of the listing extras
@@ -568,9 +647,10 @@ def insights_report():
     from app.routes import ai_report as ar
     from app.services.trend_insights import compute_insights
     from app.services.trends_report import build_trends_report
+    from app.services.report_generator import render_chart_png
     data = request.get_json(force=True) or {}
     try:
-        result, _, filename = _analysis_for_insights(data)
+        result, ext_used, filename = _analysis_for_insights(data)
     except DataLoadError as exc:
         return jsonify({"error": str(exc)}), 400
     except (KeyError, ValueError, TypeError) as exc:
@@ -585,8 +665,15 @@ def insights_report():
                        "source": str(x.get("source") or "")[:20], "model": str(x.get("model") or "")[:60]})
     try:
         ins = _json_safe(compute_insights(result.table, units))
+        series = (result.summary or {}).get("series") or []
+        series_chart = None
+        if series:                     # readings by site / SensorID, one colour each (same chart as the other reports)
+            try:
+                series_chart = render_chart_png(result.table, value_column, ext_used)
+            except Exception:  # noqa: BLE001 - the report is built without it
+                series_chart = None
         blob = build_trends_report(ins, location=location, units=units, source_name=filename,
-                                   value_column=value_column, qa=qa)
+                                   value_column=value_column, qa=qa, series_chart=series_chart, series=series)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": f"Could not build the trends report: {exc}"}), 500
     ts = pd.to_datetime(result.table["Timestamp"], errors="coerce").dropna()
@@ -598,6 +685,44 @@ def insights_report():
     return jsonify({"reports": [{"token": token, "filename": name, "size": len(blob), "saved_to": saved, "kind": "docx"}],
                     "insights": ins, "questions": len(qa), "can_open": ar._can_open(),
                     "folder": str(s.output_folder) if (ar._mode() == "local" and s.output_folder) else ""})
+
+
+@api_bp.post("/ask-report")
+def ask_report():
+    """Word document of the questions asked under "Ask about this analysis" and their answers,
+    for the Open in Word / Save as... / Download / Print / Email buttons under the Ask box.
+    JSON: the analyze payload + qa [{question, answer, source, model}], location, units, file_base.
+    Named <source base>_questions_<YYYYMMDD>-<YYYYMMDD>.docx; served by /api/ai-report/file|open|print/<token>."""
+    from app.routes import ai_report as ar
+    from app.services.qa_report import build_qa_report
+    data = request.get_json(force=True) or {}
+    qa = []
+    for x in (data.get("qa") or [])[:50]:
+        if isinstance(x, dict) and str(x.get("question") or "").strip():
+            qa.append({"question": str(x.get("question"))[:1000], "answer": str(x.get("answer") or "")[:8000],
+                       "source": str(x.get("source") or "")[:20], "model": str(x.get("model") or "")[:60]})
+    if not qa:
+        return jsonify({"error": "Ask a question first."}), 400
+    try:
+        result, _, filename = _analysis_for_insights(data)
+    except DataLoadError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except (KeyError, ValueError, TypeError) as exc:
+        return jsonify({"error": f"Invalid parameters: {exc}"}), 400
+    value_column = data.get("value_column", "Value")
+    location = str(data.get("location") or "").strip()[:120] or value_column.split("[")[0].strip() or "Sensor"
+    units = str(data.get("units") or "").strip()[:12]
+    ts = pd.to_datetime(result.table["Timestamp"], errors="coerce").dropna()
+    start, end = (str(ts.min()), str(ts.max())) if len(ts) else ("", "")
+    try:
+        blob = build_qa_report(qa, location=location, units=units, source_name=filename, value_column=value_column,
+                               period=(start, end), series=(result.summary or {}).get("series") or [])
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"Could not build the questions document: {exc}"}), 500
+    name = f"{ar.file_base(data.get('file_base') or filename)}_questions_{ar.period_tag(start, end)}.docx"
+    token = ar._store(blob, name)
+    return jsonify({"reports": [{"token": token, "filename": name, "size": len(blob), "kind": "docx"}],
+                    "questions": len(qa), "can_open": ar._can_open()})
 
 
 @api_bp.post("/ask")

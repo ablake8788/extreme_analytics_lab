@@ -52,7 +52,97 @@ _SRC_ROW = "__source_row__"
 # most recent extract_series() call in this request. api.py adds them to the
 # analysis rows so the data listing can show and filter them.
 _LAST_EXTRAS: contextvars.ContextVar = contextvars.ContextVar("last_extras", default=None)
+_LAST_CATS: contextvars.ContextVar = contextvars.ContextVar("last_cats", default=None)
+# "All sites": the group of each reading of the last extract_series() (aligned with it), or None
+_LAST_GROUPS: contextvars.ContextVar = contextvars.ContextVar("last_groups", default=None)
+ALL = "__all__"
 MAX_CATEGORY_VALUES = 12
+
+# Information columns of files that stack several sites / sensors, e.g.
+#   Site | SensorCategory | SensorID | Date | Time | ... | AHU 1 (channel 0)
+# GROUP columns pick the series to analyse (one site + one sensor category at a time);
+# ID columns (one value per reading) are only shown. Names compared without case,
+# spaces, "_" or "-".
+GROUP_NAMES = ("site", "sitename", "sensorcategory", "sensorname")
+ID_NAMES = ("sensorid", "readingid", "deviceid", "pointid", "recordid")
+MAX_GROUP_VALUES = 500
+
+
+def _norm(name) -> str:
+    return "".join(ch for ch in str(name).lower() if ch.isalnum())
+
+
+def group_columns(df: pd.DataFrame) -> list:
+    """Columns that split the file into series (Site, SensorCategory, ...), in file order."""
+    return [c for c in df.columns if _norm(c) in GROUP_NAMES and not pd.api.types.is_numeric_dtype(df[c])
+            and 1 <= df[c].dropna().astype(str).str.strip().nunique() <= MAX_GROUP_VALUES]
+
+
+def info_columns(df: pd.DataFrame) -> list:
+    """Group columns + ID columns (SensorID, ...): shown in the listing and exports."""
+    groups = group_columns(df)
+    return [c for c in df.columns if c in groups or _norm(c) in ID_NAMES]
+
+
+def group_values(df: pd.DataFrame) -> list:
+    """[{"column", "values": [{"value", "count"}]}] for the step 2 dropdowns."""
+    out = []
+    for c in group_columns(df):
+        counts = df[c].dropna().astype(str).str.strip().value_counts(sort=False)
+        order = list(dict.fromkeys(df[c].dropna().astype(str).str.strip()))      # file order
+        out.append({"column": str(c), "values": [{"value": v, "count": int(counts[v])} for v in order]})
+    return out
+
+
+def group_combos(df: pd.DataFrame) -> list:
+    """The combinations of the group columns that occur in the file, with their row counts
+    (file order), so a Sensor category list can follow the chosen Site."""
+    cols = group_columns(df)
+    if not cols:
+        return []
+    g = df[cols].astype(str).apply(lambda s: s.str.strip())
+    counts = g.value_counts(sort=False)
+    seen = list(dict.fromkeys(map(tuple, g.to_numpy().tolist())))
+    return [{"values": dict(zip(map(str, cols), k)), "count": int(counts[k])} for k in seen]
+
+
+def _filter_mask(df: pd.DataFrame, filters) -> pd.Series | None:
+    """Rows matching {column: value} (blank / "All" = any). Unknown columns are ignored."""
+    if not isinstance(filters, dict):
+        return None
+    mask = None
+    for col, want in filters.items():
+        if col not in df.columns or want is None or str(want).strip() in ("", "All", "__all__"):
+            continue
+        m = df[col].astype(str).str.strip() == str(want).strip()
+        mask = m if mask is None else (mask & m)
+    return mask
+
+
+def filter_label(filters) -> str:
+    if not isinstance(filters, dict):
+        return ""
+    return ", ".join(f"{k} = {v}" for k, v in filters.items() if v not in (None, "", "All", ALL))
+
+
+def last_series_groups():
+    """For "All sites": one label per reading of the last extract_series() ("La-Z-Boy Jensen Beach",
+    or "Site - SensorCategory" when several columns are set to all), else None."""
+    return _LAST_GROUPS.get()
+
+
+def _all_columns(df: pd.DataFrame, filters) -> list:
+    """Group columns set to "All" (ALL) that really hold several values."""
+    if not isinstance(filters, dict):
+        return []
+    return [c for c, v in filters.items() if v == ALL and c in df.columns and c in group_columns(df)
+            and df[c].dropna().astype(str).str.strip().nunique() > 1]
+
+
+def last_categories():
+    """Names of the category columns (2-12 values, e.g. Day/Night) in the last extras:
+    these get filter buttons in the data listing. Information columns do not."""
+    return _LAST_CATS.get() or []
 
 
 def last_extras():
@@ -63,6 +153,8 @@ def last_extras():
 
 def reset_extras():
     _LAST_EXTRAS.set(None)
+    _LAST_CATS.set(None)
+    _LAST_GROUPS.set(None)
     _LAST_META.set(None)
 
 
@@ -252,7 +344,7 @@ def column_names(df: pd.DataFrame) -> list:
 
 
 def extract_series(df: pd.DataFrame, timestamp_col: str | None, value_col: str,
-                   start=None, end=None):
+                   start=None, end=None, filters=None):
     """Returns (timestamps, values) as lists, in the file's time order.
 
     If no timestamp column is chosen but the loader built a DateTime column,
@@ -262,6 +354,9 @@ def extract_series(df: pd.DataFrame, timestamp_col: str | None, value_col: str,
     start / end (optional, inclusive) limit the series to a time period.
     They accept anything pandas can parse, e.g. "2025-08-01T11:30" from an
     HTML datetime-local input. Blank values mean "no limit".
+
+    filters (optional) {column: value} keeps only the readings of one site /
+    sensor category, for files that stack several (see group_columns).
     """
     if value_col not in df.columns:
         raise DataLoadError(f"Value column '{value_col}' not found.")
@@ -271,6 +366,12 @@ def extract_series(df: pd.DataFrame, timestamp_col: str | None, value_col: str,
 
     timestamps = _resolve_timestamps(df, timestamp_col)
     combined = pd.DataFrame({"ts": timestamps, "val": values}).dropna(subset=["val"])
+    mask = _filter_mask(df, filters)
+    if mask is not None:
+        combined = combined[mask.loc[combined.index].to_numpy()]
+        if combined.empty:
+            raise DataLoadError(f"No readings in '{value_col}' for {filter_label(filters)}.")
+    all_cols = _all_columns(df, filters)
 
     start_ts, end_ts = _parse_bound(start, "From"), _parse_bound(end, "To")
     if start_ts is not None or end_ts is not None:
@@ -291,9 +392,22 @@ def extract_series(df: pd.DataFrame, timestamp_col: str | None, value_col: str,
         if combined.empty:
             raise DataLoadError("No readings fall inside the selected time period.")
 
+    groups = None
+    if all_cols:   # "All sites": block by block in the order the sites first appear, time order inside
+        key = df.loc[combined.index, all_cols].astype(str).apply(lambda col: col.str.strip()).agg(" - ".join, axis=1)
+        order = {k: i for i, k in enumerate(dict.fromkeys(key))}
+        pos = np.argsort(key.map(order).to_numpy(), kind="stable")
+        combined = combined.iloc[pos]
+        groups = list(key.iloc[pos])
+    _LAST_GROUPS.set(groups)
+
+    info = info_columns(df)
+    cats = [c for c in category_columns(df) if c not in info]
+    cats += [c for c in all_cols if df[c].dropna().astype(str).str.strip().nunique() <= MAX_CATEGORY_VALUES]   # Site filter in the listing
     extras = {c: [None if pd.isna(v) else str(v).strip() for v in df.loc[combined.index, c]]
-              for c in category_columns(df)}
+              for c in info + cats}
     _LAST_EXTRAS.set(extras or None)
+    _LAST_CATS.set(cats)
     _LAST_META.set(_series_meta(df, combined.index, value_col))
 
     return list(combined["ts"]), list(combined["val"])
@@ -336,9 +450,13 @@ def _series_meta(df: pd.DataFrame, idx, value_col: str) -> dict:
     return meta
 
 
-def time_range(df: pd.DataFrame, timestamp_col: str | None):
+def time_range(df: pd.DataFrame, timestamp_col: str | None, filters=None):
     """Returns (first, last, count) of the timestamp column as pandas
-    Timestamps, or (None, None, count) if it is not a date/time column."""
+    Timestamps, or (None, None, count) if it is not a date/time column.
+    filters: only the rows of one site / sensor category (see extract_series)."""
+    mask = _filter_mask(df, filters)
+    if mask is not None:
+        df = df[mask.to_numpy()]
     ts = _as_datetimes(_resolve_timestamps(df, timestamp_col))
     valid = ts.dropna() if ts is not None else pd.Series(dtype="datetime64[ns]")
     if valid.empty:

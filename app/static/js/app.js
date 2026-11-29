@@ -191,7 +191,7 @@ function renderResults(data) {
     <td>${fmt(r.MaterialityScore)}</td>
   </tr>`).join('');
 
-  drawChart(rows);
+  drawChart(rows, data.summary && data.summary.series);   // one colour per site / SensorID
 }
 
 // History database (SQL Server). [history] enabled = true shows a "Save to history" button
@@ -257,7 +257,10 @@ function fmt(v) {
   return v;
 }
 
-function drawChart(rows) {
+// the same bright colours as the report charts and the chart explorer
+const SERIES_COLORS = ['#1f6feb', '#0ca678', '#f08c00', '#d6336c', '#7048e8', '#0b7285'];
+
+function drawChart(rows, series) {
   const ctx = $('chart').getContext('2d');
   if (chartInstance) chartInstance.destroy();
   const labels = rows.map(r => r.Timestamp);
@@ -276,7 +279,7 @@ function drawChart(rows) {
     data: {
       labels,
       datasets: [
-        { label: 'Value', data: values, borderColor: '#2f6fed', backgroundColor: 'transparent', pointBackgroundColor: pointColors, pointRadius: 2.5, borderWidth: 2, tension: 0.15 },
+        ...valueSets(values, pointColors, series, rows.length),
         { label: 'Upper limit', data: upper, borderColor: '#c0392b55', borderDash: [5, 4], pointRadius: 0, borderWidth: 1.3 },
         { label: 'Lower limit', data: lower, borderColor: '#c0392b55', borderDash: [5, 4], pointRadius: 0, borderWidth: 1.3 },
       ],
@@ -290,6 +293,25 @@ function drawChart(rows) {
         y: { ticks: { font: { size: 11 } }, grid: { color: '#eef2f8' } },
       },
     },
+  });
+}
+
+// Value line(s): one per site / SensorID when the results hold several (summary.series), else one
+function valueSets(values, pointColors, series, n) {
+  const one = { label: 'Value', data: values, borderColor: '#2f6fed', backgroundColor: 'transparent', pointBackgroundColor: pointColors, pointRadius: 2.5, borderWidth: 2, tension: 0.15 };
+  if (!Array.isArray(series) || series.length < 2 || series.reduce((t, g) => t + (g.row_count || 0), 0) !== n) {
+    if (Array.isArray(series) && series.length === 1 && series[0].sensor_id) one.label = `${series[0].group} - SensorID ${series[0].sensor_id}`;
+    return [one];
+  }
+  let at = 0;
+  return series.map((g, k) => {
+    const a = at, b = at + g.row_count;
+    at = b;
+    const color = SERIES_COLORS[k % SERIES_COLORS.length];
+    const id = g.sensor_id ? (/IDs$/.test(g.sensor_id) ? ` - ${g.sensor_id}` : ` - SensorID ${g.sensor_id}`) : '';
+    return { label: `${g.group}${id}`, data: values.map((v, i) => (i >= a && i < b ? v : null)), spanGaps: false,
+      borderColor: color, backgroundColor: 'transparent',
+      pointBackgroundColor: pointColors.map((c) => (c === '#2f6fed' ? color : c)), pointRadius: 2.5, borderWidth: 2, tension: 0.15 };
   });
 }
 
@@ -420,12 +442,14 @@ function markdownToHtml(md) {
     if (!token) return;
     const sheet = document.getElementById('sheetSelect')?.value || '';
     const tsCol = document.getElementById('timestampColumn')?.value || '';
-    const key = [token, sheet, tsCol].join('|');
+    const filters = window.TAL_seriesFilters ? window.TAL_seriesFilters() : null;   // Site / SensorCategory (series_filter.js)
+    const key = [token, sheet, tsCol, JSON.stringify(filters || {})].join('|');
     if (!force && key === lastKey) return;
     lastKey = key;
     info.textContent = 'Reading time range...';
     try {
       const q = new URLSearchParams({ token, sheet, timestamp_column: tsCol });
+      if (filters) q.set('filters', JSON.stringify(filters));
       const res = await fetch('/api/time_range?' + q.toString());
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
@@ -447,6 +471,8 @@ function markdownToHtml(md) {
       info.textContent = e.message;
     }
   }
+
+  window.TAL_reloadTimeRange = () => loadRange(true);
 
   document.getElementById('dateFullRange').onclick = () => {
     fromEl.value = full.start;

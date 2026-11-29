@@ -35,6 +35,62 @@ STATE_COLORS = {
 # Chart
 # --------------------------------------------------------------------------
 
+# Bright, clearly different colours for the sites / sensors of one chart ("All sites")
+SERIES_COLORS = ["#1f6feb", "#0ca678", "#f08c00", "#d6336c", "#7048e8", "#0b7285"]
+
+
+def series_blocks(table: pd.DataFrame) -> list:
+    """[(start, end, label, colour)] when the table holds several sites / sensors (or one
+    with a SensorID), from table.attrs["series_groups"]; else []."""
+    groups = (getattr(table, "attrs", {}) or {}).get("series_groups") or []
+    if not groups or sum(int(g.get("row_count") or 0) for g in groups) != len(table):
+        return []
+    out, at = [], 0
+    for k, g in enumerate(groups):
+        n = int(g.get("row_count") or 0)
+        sid = g.get("sensor_id") or ""
+        label = " · ".join(x for x in (g.get("group") or "", f"SensorID {sid}" if sid and not sid.endswith("IDs") else sid) if x)
+        out.append((at, at + n, label or f"Series {k + 1}", SERIES_COLORS[k % len(SERIES_COLORS)]))
+        at += n
+    return out
+
+
+def _norm_name(c) -> str:
+    return "".join(ch for ch in str(c).lower() if ch.isalnum())
+
+
+def frame_series(df: pd.DataFrame) -> list:
+    """[(label, colour, mask)] for a results frame that has Site / SensorID columns (as the
+    app's results files and listing exports have): one entry per site - or per SensorID when
+    there is no Site column - in the order they first appear. [] when the frame has neither.
+    The label names the sensor: "La-Z-Boy Pickerington · SensorID FFEF4075-...".
+    Works on any row order (the AI report sorts by time, which mixes the sites)."""
+    from app.services.data_loader import ID_NAMES
+    site = next((c for c in df.columns if _norm_name(c) in ("site", "sitename")), None)
+    sid = next((c for c in df.columns if _norm_name(c) in ID_NAMES), None)
+    key_col = site or sid
+    if key_col is None or df.empty:
+        return []
+    keys = df[key_col].astype(str).str.strip().where(df[key_col].notna(), "")
+    order = list(dict.fromkeys(k for k in keys if k))
+    if not order or (key_col == sid and len(order) > len(SERIES_COLORS) * 2):
+        return []                                    # a per-reading ID and no Site: nothing to split by
+    out = []
+    for k, key in enumerate(order):
+        mask = (keys == key).to_numpy()
+        label = key
+        if site and sid:
+            ids = df.loc[mask, sid].dropna().astype(str).str.strip().unique()
+            if len(ids) == 1:
+                label = f"{key} · SensorID {ids[0]}"
+            elif len(ids) > 1:
+                label = f"{key} · {len(ids)} sensor IDs"
+        elif key_col == sid:
+            label = f"SensorID {key}"
+        out.append((label, SERIES_COLORS[k % len(SERIES_COLORS)], mask))
+    return out
+
+
 def render_chart_png(table: pd.DataFrame, value_label: str, ext_params) -> bytes:
     """Renders the value series with upper/lower bands and state-colored
     points, matching the style used in the manual analysis report. Returns
@@ -52,12 +108,18 @@ def render_chart_png(table: pd.DataFrame, value_label: str, ext_params) -> bytes
     fig.patch.set_facecolor("#FCFCFA")
     ax.set_facecolor("#FCFCFA")
 
-    ax.plot(x, t["Value"], color="#2f6fed", linewidth=1.5, label=value_label, zorder=3)
-
-    if "UpperLimit" in t.columns and t["UpperLimit"].notna().any():
-        ax.plot(x, t["UpperLimit"], color="#c0392b", linewidth=1, linestyle="--", alpha=0.5, label="Upper/Lower limit")
-        ax.plot(x, t["LowerLimit"], color="#c0392b", linewidth=1, linestyle="--", alpha=0.5)
-        ax.fill_between(x, t["LowerLimit"], t["UpperLimit"], color="#c0392b", alpha=0.04)
+    blocks = series_blocks(table) or [(0, len(t), value_label, "#2f6fed")]
+    xs = pd.Series(list(x)) if not is_datetime else t["Timestamp"]
+    has_band = "UpperLimit" in t.columns and t["UpperLimit"].notna().any()
+    for k, (a, b, label, color) in enumerate(blocks):      # one line (and band) per site / sensor
+        bx, bt = xs.iloc[a:b], t.iloc[a:b]
+        ax.plot(bx, bt["Value"], color=color, linewidth=1.5 if len(blocks) == 1 else 1.2, label=label, zorder=3)
+        if has_band:
+            ax.plot(bx, bt["UpperLimit"], color="#c0392b", linewidth=1, linestyle="--", alpha=0.5,
+                    label="Upper/Lower limit" if k == 0 else None)
+            ax.plot(bx, bt["LowerLimit"], color="#c0392b", linewidth=1, linestyle="--", alpha=0.5)
+            ax.fill_between(bx, bt["LowerLimit"], bt["UpperLimit"], color=color if len(blocks) > 1 else "#c0392b",
+                            alpha=0.06 if len(blocks) > 1 else 0.04)
 
     plotted = set()
     for state, color in STATE_COLORS.items():

@@ -58,6 +58,7 @@
       .dl button { border: 1px solid #d7e0ea; background: #fff; color: #16232e; border-radius: 7px; padding: 4px 10px; font-size: 13px; cursor: pointer; width: auto; min-width: 0; margin: 0; }
       .dl button:hover { background: #eef3fb; }
       .dl button:disabled { opacity: .4; cursor: default; }
+      .dl .dl-id { font-family: Consolas, "Cascadia Mono", monospace; font-size: 11.5px; color: #5d6975; }
       .dl-seg { display: inline-flex; border: 1px solid #d7e0ea; border-radius: 8px; overflow: hidden; }
       .dl-seg button { border: none; border-radius: 0; border-right: 1px solid #d7e0ea; }
       .dl-seg button:last-child { border-right: none; }
@@ -212,7 +213,13 @@
   function columns() {
     const have = (k) => S.rows.length && k in S.rows[0];
     const cols = [['Timestamp', 'Timestamp', (r) => esc(String(r.Timestamp ?? '').replace('T', ' ')), '']];
-    S.cats.forEach((c) => cols.push([c, c, (r) => catPill(r[c]), '']));
+    // file columns in the file's order: information columns (Site, SensorCategory, SensorID) as text,
+    // category columns (Day/Night, Site with All sites) as pills with a filter
+    const order = (S.order || []).filter((c) => S.info.includes(c) || S.cats.includes(c));
+    S.info.concat(S.cats).forEach((c) => { if (!order.includes(c)) order.push(c); });
+    order.forEach((c) => cols.push(S.cats.includes(c) ? [c, c, (r) => catPill(r[c]), '']
+      : [c, c, (r) => (/id$/i.test(c.replace(/[^A-Za-z]/g, ''))
+        ? `<span class="dl-id" title="${esc(r[c] ?? '')}">${esc(r[c] ?? '')}</span>` : esc(r[c] ?? '')), '']));
     cols.push(['Value', 'Value', (r) => fmt(r.Value), 'num']);
     if (have('ZScore')) cols.push(['ZScore', 'Z', (r) => fmt(r.ZScore), 'num']);
     if (have('State')) cols.push(['State', 'State', (r) => badge(r.State), '']);
@@ -318,7 +325,9 @@
     if (!S.filtered.length) return;
     const first = S.rows[0];
     const keys = Object.keys(first);
-    const lead = ['Timestamp', ...S.cats, 'Value'];
+    const fileCols = (S.order || []).filter((c) => (S.info || []).includes(c) || S.cats.includes(c));
+    (S.info || []).concat(S.cats).forEach((c) => { if (!fileCols.includes(c)) fileCols.push(c); });
+    const lead = ['Timestamp', ...fileCols, 'Value'];
     const cols = lead.filter((k) => keys.includes(k)).concat(keys.filter((k) => !lead.includes(k)));
     // readings removed by Max time gap: in the export (time order), same Day/Night filter, all states only
     const removed = S.stateFilter === 'all'
@@ -397,7 +406,9 @@
     S.rows = rows;
     S.removed = Array.isArray(data.removed_rows) ? data.removed_rows : [];   // readings removed by Max time gap
     S.gaps = data.gaps && Array.isArray(data.gaps.items) ? data.gaps : null;
-    S.cats = detectCats(rows, data.category_columns);
+    S.info = (Array.isArray(data.info_columns) ? data.info_columns : []).filter((c) => c in rows[0]);
+    S.order = Array.isArray(data.listing_columns) ? data.listing_columns : [];
+    S.cats = detectCats(rows, data.category_columns).filter((c) => !S.info.includes(c));
     S.cats.forEach((c) => { if (!(c in S.catFilter)) S.catFilter[c] = 'All'; });
     buildFilters();
     applyFilters();

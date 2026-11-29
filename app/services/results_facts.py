@@ -217,6 +217,9 @@ def compute_facts(df: pd.DataFrame, location: str = "", units: str = "", source_
     comparison = None
     try:
         from app.services.extreme_change_engine import ExtremeParams, ChangeParams, MaterialityWeights, run_analysis
+        from app.services.data_loader import last_series_groups
+        if len(set(last_series_groups() or [])) > 1:
+            raise ValueError("All sites: the window comparison is made per site only")   # -> no comparison
         rows = []
         for w in sorted({w for w in (window or 20, per_day) if w}):
             r = run_analysis(list(t), list(v), ExtremeParams(window=w), ChangeParams(roc_baseline_window=w),

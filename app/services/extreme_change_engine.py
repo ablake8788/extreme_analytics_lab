@@ -527,3 +527,45 @@ def _run_analysis(timestamps, values, ext_params, chg_params, weights, gap_times
         "max_abs_zscore": float(np.nanmax(np.abs(extreme_df["ZScore"]))) if len(extreme_df) else None,
     }
     return AnalysisResult(table=table, summary=summary, keep=keep, gap_minutes=gap_min.to_numpy())
+
+
+# ------------------------------------------------------------------ several sites in one request
+def run_grouped_analysis(timestamps, values, groups, ext_params: ExtremeParams, chg_params: ChangeParams,
+                         weights: MaterialityWeights, gap_times=None) -> AnalysisResult:
+    """"All sites": the readings come group by group (one block per site / sensor, see
+    data_loader.extract_series). Each block is analysed on its own - its own baseline,
+    limits, persistence and time gaps - and the results are joined in the same order,
+    so readings of one site are never compared with another site's."""
+    groups = list(groups or [])
+    n = len(values)
+    if len(groups) != n or len(set(groups)) < 2:
+        return run_analysis(timestamps, values, ext_params, chg_params, weights, gap_times=gap_times)
+    blocks, start = [], 0
+    for i in range(1, n + 1):
+        if i == n or groups[i] != groups[start]:
+            blocks.append((start, i))
+            start = i
+    tables, keeps, gaps, sums = [], [], [], []
+    ts, vs = list(timestamps), list(values)
+    gt = list(gap_times) if gap_times is not None and len(gap_times) == n else None
+    for a, b in blocks:
+        if b - a < 5:
+            raise ValueError(f"'{groups[a]}' has only {b - a} readings - at least 5 are needed for each site.")
+        r = run_analysis(ts[a:b], vs[a:b], ext_params, chg_params, weights, gap_times=gt[a:b] if gt else None)
+        tables.append(r.table)
+        keeps.append(r.keep if r.keep is not None else np.ones(b - a, dtype=bool))
+        gaps.append(r.gap_minutes if r.gap_minutes is not None else np.full(b - a, np.nan))
+        sums.append(r.summary)
+    table = pd.concat(tables, ignore_index=True)
+    add = ("row_count", "readings_in_file", "extreme_periods", "persistent_periods", "confirmed_shift_periods",
+           "material_extreme_periods", "abnormal_change_periods", "material_change_periods", "skipped_readings")
+    summary = dict(sums[0])
+    for k in add:
+        summary[k] = int(sum(int(s.get(k) or 0) for s in sums))
+    zs = [s.get("max_abs_zscore") for s in sums if s.get("max_abs_zscore") is not None]
+    summary["max_abs_zscore"] = float(max(zs)) if zs else None
+    notes = [f"{groups[a]}: {s['max_gap_note']}" for (a, _), s in zip(blocks, sums) if s.get("max_gap_note")]
+    summary["max_gap_note"] = " | ".join(notes) if notes else sums[0].get("max_gap_note")
+    summary["groups"] = [{"group": groups[a], "readings": b - a, "row_count": s["row_count"],
+                          "extreme_periods": s["extreme_periods"]} for (a, b), s in zip(blocks, sums)]
+    return AnalysisResult(table=table, summary=summary, keep=np.concatenate(keeps), gap_minutes=np.concatenate(gaps))
