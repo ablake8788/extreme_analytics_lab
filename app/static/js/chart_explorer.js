@@ -50,6 +50,7 @@
       layout: null, // last drawn geometry
       title: '',    // site / sensor of this chart when the results hold several ("All sites")
     color: '',    // its line colour (one bright colour per site / sensor, as in the report charts)
+    series: null, // several sensors in one chart (History summary): [{label, color, value, ma, up, lo, flag, state, z}]
     };
 
     let root, plot, axis, scroller, inner, tip, cross, pageInput, pageTotal, rangeLabel,
@@ -269,6 +270,11 @@
 
     function placeUI() {
       if (root.isConnected) return;
+      if (opts.host) {                                   // a chart placed by another part of the page (History tab)
+        opts.host.appendChild(root);
+        root.querySelector('[data-cx=orig]').style.display = 'none';
+        return;
+      }
       if (opts.prev) {                                   // 2nd, 3rd ... chart: right under the one before
         const before = opts.prev().rootEl();
         before.after(root);
@@ -396,10 +402,25 @@
       cross.style.display = 'block';
       cross.style.left = `${x}px`;
       cross.style.height = `${L.h}px`;
-      const rows = [
-        `<b>${fmtTime(r.Timestamp, true)}</b>`,
-        `Value: <b>${fmtNum(num(r.Value))}</b>`,
-      ];
+      const rows = [`<b>${fmtTime(r.Timestamp, true)}</b>`];
+      if (S.series) {                                    // one line per sensor
+        S.series.forEach((k) => {
+          const v = num(r[k.value]);
+          rows.push(`<span style="color:${k.color}">&#x25A0;</span> ${k.label}: <b>${v === null ? '-' : fmtNum(v)}</b>`
+            + (num(r[k.up]) !== null ? ` <span style="opacity:.75">(${fmtNum(num(r[k.lo]))} to ${fmtNum(num(r[k.up]))})</span>` : '')
+            + (r[k.state] && r[k.state] !== 'Normal' ? ` <b style="color:${STATE_COLORS[r[k.state]] || '#9fd0ff'}">${r[k.state]}</b>` : ''));
+        });
+        rows.push(`<span style="opacity:.7">Row ${(pageStart() + i + 1).toLocaleString()} of ${S.rows.length.toLocaleString()}</span>`);
+        tip.innerHTML = rows.join('<br>');
+        tip.style.display = 'block';
+        const fr = root.querySelector('.cx-frame');
+        const sx = AXIS_W + x - scroller.scrollLeft;
+        let lf = sx + 14;
+        if (lf + tip.offsetWidth > fr.clientWidth - 6) lf = sx - tip.offsetWidth - 14;
+        tip.style.left = `${Math.max(4, lf)}px`; tip.style.top = `${PAD_TOP + 4}px`;
+        return;
+      }
+      rows.push(`Value: <b>${fmtNum(num(r.Value))}</b>`);
       if (num(r.MovingAverage) !== null) rows.push(`Moving avg: ${fmtNum(num(r.MovingAverage))}`);
       if (num(r.UpperLimit) !== null) rows.push(`Limits: ${fmtNum(num(r.LowerLimit))} to ${fmtNum(num(r.UpperLimit))}`);
       if (num(r.ZScore) !== null) rows.push(`Z-score: ${fmtNum(num(r.ZScore))}`);
@@ -474,10 +495,13 @@
       // y range from what is shown
       let lo = Infinity, hi = -Infinity;
       const take = (v) => { if (v !== null) { if (v < lo) lo = v; if (v > hi) hi = v; } };
+      const sets = S.series || [{ value: 'Value', ma: 'MovingAverage', up: 'UpperLimit', lo: 'LowerLimit' }];
       for (const r of data) {
-        if (S.show.value || S.show.extremes) take(num(r.Value));
-        if (S.show.ma) take(num(r.MovingAverage));
-        if (S.show.limits) { take(num(r.UpperLimit)); take(num(r.LowerLimit)); }
+        for (const k of sets) {
+          if (S.show.value || S.show.extremes) take(num(r[k.value]));
+          if (S.show.ma) take(num(r[k.ma]));
+          if (S.show.limits) { take(num(r[k.up])); take(num(r[k.lo])); }
+        }
       }
       if (!Number.isFinite(lo)) { lo = 0; hi = 1; }
       if (lo === hi) { lo -= 1; hi += 1; }
@@ -520,6 +544,8 @@
         g.fillText(label, tx, PAD_TOP + plotH + 8);
       }
 
+      if (S.series) { drawSeries(g, data, x, y, px); return; }
+
       // band between limits
       if (S.show.limits) {
         g.fillStyle = COLORS.band;
@@ -557,6 +583,45 @@
       }
     }
 
+    // several sensors on one time line: band, limits, moving average, value and extremes per sensor
+    function drawSeries(g, data, x, y, px) {
+      const alpha = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
+      S.series.forEach((k) => {
+        if (!S.show.limits) return;
+        g.fillStyle = alpha(k.color, 0.08);
+        let seg = [];
+        const flush = () => {
+          if (seg.length > 1) {
+            g.beginPath();
+            seg.forEach(([i, up], j) => (j ? g.lineTo(x(i), y(up)) : g.moveTo(x(i), y(up))));
+            for (let j = seg.length - 1; j >= 0; j--) g.lineTo(x(seg[j][0]), y(seg[j][2]));
+            g.closePath(); g.fill();
+          }
+          seg = [];
+        };
+        data.forEach((r, i) => { const up = num(r[k.up]), dn = num(r[k.lo]); if (up === null || dn === null) flush(); else seg.push([i, up, dn]); });
+        flush();
+        line(g, data, k.up, alpha(k.color, 0.55), 1, [4, 3], x, y);
+        line(g, data, k.lo, alpha(k.color, 0.55), 1, [4, 3], x, y);
+      });
+      S.series.forEach((k) => {
+        if (S.show.ma) line(g, data, k.ma, alpha(k.color, 0.6), 1.2, [6, 3], x, y);
+        if (S.show.value) line(g, data, k.value, k.color, px < 1 ? 1 : 1.6, [], x, y);
+      });
+      if (S.show.extremes) {
+        const r0 = px >= 6 ? 4 : px >= 2 ? 3 : 2.2;
+        S.series.forEach((k) => data.forEach((r, i) => {
+          const f = r[k.flag];
+          if (!(f === true || f === 'True' || f === 1 || f === 'true')) return;
+          const v = num(r[k.value]);
+          if (v === null) return;
+          g.fillStyle = STATE_COLORS[r[k.state]] || '#ef4444';
+          g.beginPath(); g.arc(x(i), y(v), r0, 0, Math.PI * 2); g.fill();
+          g.strokeStyle = k.color; g.lineWidth = 1; g.stroke();
+        }));
+      }
+    }
+
     function line(g, data, key, color, w, dash, x, y) {
       g.strokeStyle = color; g.lineWidth = w; g.setLineDash(dash); g.lineJoin = 'round';
       g.beginPath();
@@ -570,10 +635,11 @@
     }
 
     // ---------------------------------------------------------------- save
-    const siteTag = () => (S.title ? safe(S.title) + '_' : '');   // file names of one site's chart
+    // file names of one site's chart (a History chart's own file name already has the site)
+    const siteTag = () => (S.title && !opts.sourceName ? safe(S.title) + '_' : '');
     function seriesName() {
       const sel = document.getElementById('valueColumn');
-      const txt = (sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].text : '') || 'Value';
+      const txt = opts.valueLabel || (sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].text : '') || 'Value';
       return S.title ? `${S.title} - ${txt}` : txt;
     }
     function safe(s) {
@@ -649,7 +715,8 @@
 
       // legend
       const items = [];
-      if (S.show.value) items.push(['line', S.color || COLORS.value, S.title || 'Value']);
+      if (S.series) S.series.forEach((k) => { if (S.show.value) items.push(['line', k.color, k.label]); });
+      else if (S.show.value) items.push(['line', S.color || COLORS.value, S.title || 'Value']);
       if (S.show.ma) items.push(['line', COLORS.ma, 'Moving avg']);
       if (S.show.limits) items.push(['dash', COLORS.limit, 'Limits']);
       if (S.show.extremes) Object.entries(STATE_COLORS).filter(([k]) => k !== 'Persistence ends')
@@ -675,7 +742,7 @@
       g.fillText(`Saved ${new Date().toLocaleString()}${badge ? '  ' + badge[0] : ''}`, outW - margin, ly + 5 * dpr);
 
       const name = window.TAL_fileName   // <source>_extreme_chart_p<N>_full|view_<dates>.png
-        ? window.TAL_fileName(`${siteTag()}extreme_chart_p${S.page + 1}_${full ? 'full' : 'view'}`, [first, last], 'png')
+        ? window.TAL_fileName(`${siteTag()}extreme_chart_p${S.page + 1}_${full ? 'full' : 'view'}`, [first, last], 'png', opts.sourceName || undefined)
         : `extreme_chart_${safe(seriesName())}_${stamp(first.Timestamp)}_to_${stamp(last.Timestamp)}_p${S.page + 1}${full ? '_full' : '_view'}.png`;
       out.toBlob((blob) => {
         if (!blob) { flash('Could not create the image - try fewer points per page.'); return; }
@@ -694,6 +761,12 @@
 
     async function saveImage3D(full, btn) {
       if (!S.layout || !S.layout.data.length) { flash('Run an analysis first.'); return; }
+      if (S.series && opts.summary3d) {                 // several sensors: the 3D summary chart drawn by the server
+        const p = opts.summary3d();
+        download(p.blob, p.name);
+        flash(`${download.emailed ? 'Ready to email' : 'Saved'} ${p.name} (3D summary of the whole period)`);
+        return;
+      }
       hideTip();
       const L = S.layout;
       const [i0, i1] = visibleIndexRange(full);
@@ -713,7 +786,7 @@
         footer: `Saved ${new Date().toLocaleString()}${badge ? '  ' + badge[0] : ''}`,
       };
       const name = window.TAL_fileName   // <source>_extreme_chart_p<N>_full|view_3d_<dates>.png
-        ? window.TAL_fileName(`${siteTag()}extreme_chart_p${S.page + 1}_${full ? 'full' : 'view'}_3d`, [first, last], 'png')
+        ? window.TAL_fileName(`${siteTag()}extreme_chart_p${S.page + 1}_${full ? 'full' : 'view'}_3d`, [first, last], 'png', opts.sourceName || undefined)
         : `extreme_chart_${safe(seriesName())}_${stamp(first.Timestamp)}_to_${stamp(last.Timestamp)}_p${S.page + 1}${full ? '_full' : '_view'}_3d.png`;
       const label = btn ? btn.textContent : '';
       if (btn) { btn.disabled = true; btn.textContent = 'Drawing 3D...'; }
@@ -745,7 +818,7 @@
       const cols = preferred.filter((c) => c in data[0]).concat(Object.keys(data[0]).filter((c) => !preferred.includes(c)));
       const first = data[0], last = data[data.length - 1];
       const name = window.TAL_fileName   // <source>_extreme_data_p<N>_<dates>.xlsx
-        ? window.TAL_fileName(`${siteTag()}extreme_data_p${S.page + 1}`, data, 'xlsx')
+        ? window.TAL_fileName(`${siteTag()}extreme_data_p${S.page + 1}`, data, 'xlsx', opts.sourceName || undefined)
         : `extreme_data_${safe(seriesName())}_${stamp(first.Timestamp)}_to_${stamp(last.Timestamp)}_p${S.page + 1}.xlsx`;
       flash('Creating the Excel file...');
       try {
@@ -781,7 +854,7 @@
     }
 
     return {
-      load, hide, rootEl: () => root, rows: () => S.rows,
+      load, hide, rootEl: () => root, rows: () => S.rows, setSeries: (list) => { S.series = list && list.length ? list : null; },
       pageRows: () => pageRows(),
       pageInfo: () => ({ page: S.page + 1, pages: pageCount() }),
       goTo(i) {
@@ -859,6 +932,14 @@
   // Public hook (ai_report.js: page rows / page info of the first chart; data_listing.js: go to row i)
   window.ChartExplorer = {
     load: (rows) => loadAll(null, rows),
+    // a separate interactive chart inside `host` (History tab): same toolbar, paging, zoom, Save and Email
+    create(host, rows, o) {
+      o = o || {};
+      const c = makeExplorer({ host, valueLabel: o.valueLabel || '', sourceName: o.sourceName || '', summary3d: o.summary3d });
+      c.setSeries(o.series || null);
+      c.load(normalize(rows), o.title || '', o.note || '', o.color || '');
+      return c;
+    },
     pageRows: () => (active[0] ? active[0].chart.pageRows() : []),
     pageInfo: () => (active[0] ? active[0].chart.pageInfo() : { page: 1, pages: 1 }),
     goTo(i) {

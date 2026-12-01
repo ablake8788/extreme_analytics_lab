@@ -689,7 +689,7 @@ def insights_report():
 
 @api_bp.post("/ask-report")
 def ask_report():
-    """Word document of the questions asked under "Ask about this analysis" and their answers,
+    """Word document of the questions asked under "Ask AI about this analysis" and their answers,
     for the Open in Word / Save as... / Download / Print / Email buttons under the Ask box.
     JSON: the analyze payload + qa [{question, answer, source, model}], location, units, file_base.
     Named <source base>_questions_<YYYYMMDD>-<YYYYMMDD>.docx; served by /api/ai-report/file|open|print/<token>."""
@@ -727,7 +727,7 @@ def ask_report():
 
 @api_bp.post("/ask")
 def ask_question():
-    """'Ask about this analysis': the question is answered by OpenAI from the
+    """'Ask AI about this analysis': the question is answered by OpenAI from the
     calculated facts only (results_facts + trend_insights + engine summary).
     JSON: the analyze payload + question, location, units."""
     from app.ai_settings import load_ai_settings

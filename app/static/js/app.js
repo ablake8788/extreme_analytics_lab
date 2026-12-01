@@ -204,6 +204,9 @@ fetch('/api/history/status').then((r) => r.json()).then((d) => { window.TAL_HIST
 const histEsc = (t) => String(t == null ? '' : t).replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
 
 function historyBody(h) {
+  if (h && Array.isArray(h.runs) && h.runs.length > 1)          // All sites: one run per site / sensor
+    return `Saved to the history database as runs ${h.runs.map((r) => `#${r.run_id} (${histEsc(r.label)})`).join(' and ')}` +
+      (h.errors && h.errors.length ? ` <span style="color:#c62828">- not saved: ${histEsc(h.errors.join('; '))}</span>` : '');
   if (h && h.run_id) return `Saved to the history database as run #${h.run_id}`;
   if (h && h.error) return `<span style="color:#c62828">Not saved: ${histEsc(String(h.error).replace(/^(Not saved:\s*)+/, ''))}</span> ` +
                            `<button type="button" class="hist-save" onclick="saveAnalysisToHistory().catch(() => {})">Try again</button>`;

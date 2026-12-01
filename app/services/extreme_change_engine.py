@@ -567,5 +567,30 @@ def run_grouped_analysis(timestamps, values, groups, ext_params: ExtremeParams, 
     notes = [f"{groups[a]}: {s['max_gap_note']}" for (a, _), s in zip(blocks, sums) if s.get("max_gap_note")]
     summary["max_gap_note"] = " | ".join(notes) if notes else sums[0].get("max_gap_note")
     summary["groups"] = [{"group": groups[a], "readings": b - a, "row_count": s["row_count"],
-                          "extreme_periods": s["extreme_periods"]} for (a, b), s in zip(blocks, sums)]
+                          "extreme_periods": s["extreme_periods"], "summary": dict(s)} for (a, b), s in zip(blocks, sums)]
     return AnalysisResult(table=table, summary=summary, keep=np.concatenate(keeps), gap_minutes=np.concatenate(gaps))
+
+
+def split_by_group(timestamps, values, result: AnalysisResult) -> list:
+    """The parts of an "All sites" result, one per site / sensor: [(label, timestamps, values, result)].
+    [] when the result holds one series. Used by the due diligence and the evaluation, which check
+    and score each sensor on its own (as it was analysed)."""
+    groups = (result.summary or {}).get("groups") or []
+    n, rows = len(values), len(result.table)
+    if len(groups) < 2 or sum(int(g.get("readings") or 0) for g in groups) != n \
+            or sum(int(g.get("row_count") or 0) for g in groups) != rows:
+        return []
+    series = (result.summary or {}).get("series") or []
+    ts, vs = list(timestamps), list(values)
+    parts, a, r0 = [], 0, 0
+    for k, g in enumerate(groups):
+        b, r1 = a + int(g["readings"]), r0 + int(g["row_count"])
+        sid = str((series[k] if k < len(series) else {}).get("sensor_id") or "")
+        label = g["group"] + (f" · SensorID {sid}" if sid and not sid.endswith("IDs") else "")
+        sub = AnalysisResult(table=result.table.iloc[r0:r1].reset_index(drop=True),
+                             summary=dict(g.get("summary") or {}),
+                             keep=None if result.keep is None else np.asarray(result.keep)[a:b],
+                             gap_minutes=None if result.gap_minutes is None else np.asarray(result.gap_minutes)[a:b])
+        parts.append((label, ts[a:b], vs[a:b], sub))
+        a, r0 = b, r1
+    return parts

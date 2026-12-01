@@ -60,3 +60,11 @@ deploy_package/
 
 # Seed data made from export files (sensor data)
 upstream/seed/
+
+# Office lock files (Word / Excel create these while a file is open)
+~$*
+
+# keep the review documents in info_main/results (the results/ rule above is for report output)
+!info_main/results/
+# app logs (email.log lists recipients)
+logs/

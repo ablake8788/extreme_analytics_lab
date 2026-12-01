@@ -50,7 +50,7 @@ def series_blocks(table: pd.DataFrame) -> list:
         n = int(g.get("row_count") or 0)
         sid = g.get("sensor_id") or ""
         label = " · ".join(x for x in (g.get("group") or "", f"SensorID {sid}" if sid and not sid.endswith("IDs") else sid) if x)
-        out.append((at, at + n, label or f"Series {k + 1}", SERIES_COLORS[k % len(SERIES_COLORS)]))
+        out.append((at, at + n, label or f"Series {k + 1}", g.get("color") or SERIES_COLORS[k % len(SERIES_COLORS)]))
         at += n
     return out
 
