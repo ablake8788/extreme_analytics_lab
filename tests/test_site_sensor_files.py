@@ -1,0 +1,377 @@
+"""Files that stack several sites / sensors (Site | SensorCategory | SensorID | Date | Time | ...):
+each analysis uses one site + sensor category, and the three columns reach the data listing."""
+import io
+import json
+from datetime import datetime, timedelta
+
+import openpyxl
+import pytest
+
+from app.services import data_loader as dl
+from app.services import history_writer as hw
+
+VALUE = "AHU 1 (channel 0)"
+
+
+def _file(path):
+    """Two sites, like the sample: Jensen Beach (per-reading SensorIDs) then Pickerington (one ID)."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Site", "SensorCategory", "SensorID", "Date", "Time", "Timezone", "Timestamp (UTC)", "Day/Night", VALUE])
+    ws.append([None, None, None, "MM/DD/YYYY", "hh:mm:ss", None, "seconds", None, "Fahrenheit"])
+    t = datetime(2025, 8, 1, 6, 0)
+    for i in range(60):                                  # Jensen Beach: 73-75 °F
+        tt = t + timedelta(minutes=15 * i)
+        ws.append(["La-Z-Boy Jensen Beach", "AHU1 temperature", f"0D67DB89-EC85-4B9B-86D5-25CD90B05C{i:02d}",
+                   datetime(tt.year, tt.month, tt.day), tt.time(), "America/New_York",
+                   int((tt + timedelta(hours=4)).timestamp()), "Day" if 7 <= tt.hour < 19 else "Night", 73 + (i % 5) * .5])
+    t = datetime(2026, 10, 6, 6, 0)
+    for i in range(80):                                  # Pickerington: 68-70 °F
+        tt = t + timedelta(minutes=15 * i)
+        ws.append(["La-Z-Boy Pickerington", "AHU1 temperature", "8F21C6D0-11AA-4C3B-9E77-0A1B2CCCA62B",
+                   datetime(tt.year, tt.month, tt.day), tt.time(), "America/New_York",
+                   int((tt + timedelta(hours=4)).timestamp()), "Day" if 7 <= tt.hour < 19 else "Night", 68 + (i % 5) * .5])
+    wb.save(path)
+    return path
+
+
+@pytest.fixture
+def stacked(tmp_path):
+    return str(_file(tmp_path / "stacked.xlsx"))
+
+
+def _value_col(df):
+    return next(c for c in df.columns if c.startswith(VALUE))
+
+
+def test_groups_and_filtered_series(stacked):
+    df = dl.read_table(stacked)
+    assert dl.group_columns(df) == ["Site", "SensorCategory"]
+    assert dl.info_columns(df) == ["Site", "SensorCategory", "SensorID"]
+    g = dl.group_values(df)
+    assert [v["value"] for v in g[0]["values"]] == ["La-Z-Boy Jensen Beach", "La-Z-Boy Pickerington"]
+    assert [c["count"] for c in dl.group_combos(df)] == [60, 80]
+
+    ts, vals = dl.extract_series(df, None, _value_col(df), filters={"Site": "La-Z-Boy Pickerington", "SensorCategory": "AHU1 temperature"})
+    assert len(vals) == 80 and min(vals) >= 68 and max(vals) <= 70 and ts[0].year == 2026
+    ex = dl.last_extras()
+    assert list(ex) == ["Site", "SensorCategory", "SensorID", "Day/Night"] and set(ex["Site"]) == {"La-Z-Boy Pickerington"}
+    assert dl.last_categories() == ["Day/Night"]                      # only Day/Night gets filter buttons
+    assert len((dl.last_meta() or {})["source_rows"]) == 80
+
+    first, last, n = dl.time_range(df, None, {"Site": "La-Z-Boy Jensen Beach"})
+    assert n == 60 and first.year == 2025 and last.year == 2025
+    with pytest.raises(dl.DataLoadError, match="Site = Nowhere"):
+        dl.extract_series(df, None, _value_col(df), filters={"Site": "Nowhere"})
+    _, all_vals = dl.extract_series(df, None, _value_col(df), filters={"Site": "All", "Unknown": "x"})
+    assert len(all_vals) == 140                                        # "All" / unknown columns: no filter
+
+
+def test_files_without_these_columns_are_unchanged(tmp_path):
+    p = tmp_path / "plain.csv"
+    p.write_text("Timestamp,Category,Value\n" + "".join(f"2025-01-01 {h:02d}:00,{'A' if h % 2 else 'B'},{h}\n" for h in range(20)))
+    df = dl.read_table(str(p))
+    assert dl.group_columns(df) == [] and dl.info_columns(df) == []
+    dl.extract_series(df, "Timestamp", "Value")
+    assert dl.last_categories() == ["Category"] and list(dl.last_extras()) == ["Category"]
+
+
+def test_upload_analyze_and_listing_columns(stacked):
+    from app import create_app
+    c = create_app().test_client()
+    with open(stacked, "rb") as f:
+        up = c.post("/api/upload", data={"file": (io.BytesIO(f.read()), "La-Z-Boy_stacked.xlsx")},
+                    content_type="multipart/form-data").get_json()
+    assert [g["column"] for g in up["groups"]] == ["Site", "SensorCategory"] and len(up["group_combos"]) == 2
+    value = next(col for col in up["columns"] if col.startswith(VALUE))
+    base = {"token": up["token"], "value_column": value, "window": 12}
+    d = c.post("/api/analyze", json=dict(base, filters={"Site": "La-Z-Boy Jensen Beach", "SensorCategory": "AHU1 temperature"})).get_json()
+    assert d["summary"]["row_count"] == 60
+    assert d["info_columns"] == ["Site", "SensorCategory", "SensorID"] and d["category_columns"] == ["Day/Night"]
+    r0 = d["rows"][0]
+    assert r0["Site"] == "La-Z-Boy Jensen Beach" and r0["SensorID"].endswith("05C00") and r0["SensorCategory"] == "AHU1 temperature"
+    d2 = c.post("/api/analyze", json=dict(base, filters={"Site": "La-Z-Boy Pickerington"})).get_json()
+    assert d2["summary"]["row_count"] == 80 and {r["Site"] for r in d2["rows"]} == {"La-Z-Boy Pickerington"}
+    tr = c.get("/api/time_range", query_string={"token": up["token"], "filters": json.dumps({"Site": "La-Z-Boy Pickerington"})}).get_json()
+    assert tr["count"] == 80 and tr["start"].startswith("2026-10-06")
+    rep = c.post("/api/report", json=dict(base, filters={"Site": "La-Z-Boy Pickerington"})).get_json()
+    assert rep["summary"]["row_count"] == 80
+    g = c.get("/api/groups", query_string={"token": up["token"]}).get_json()
+    assert g["groups"][0]["values"][1] == {"value": "La-Z-Boy Pickerington", "count": 80}
+
+
+def test_history_uses_the_file_site_and_filters_raw_readings(stacked, tmp_path):
+    assert hw._file_site({"Site": ["La-Z-Boy Pickerington"] * 3, "SensorID": ["a", "b", "c"]}) == "La-Z-Boy Pickerington"
+    assert hw._file_site({"Site": ["A", "B"]}) is None and hw._file_site(None) is None
+    job = hw._Job(settings=None, run_id=1, source_file_id=5, load_raw=True, path=tmp_path / "stacked.xlsx", sheet="",
+                  timestamp_column=None, value_column=_value_col(dl.read_table(stacked)), table=None, day_night=None,
+                  gaps=None, file_label="x", filters={"Site": "La-Z-Boy Jensen Beach"})
+    rows = hw.raw_rows(job)
+    assert len(rows) == 60 and rows[0][2].startswith("2025-08-01")
+
+
+def test_sensor_saved_under_the_file_site():
+    """An uploaded file with a Site column: the sensor is looked up / created under that site."""
+    calls = []
+
+    class Cur:
+        def __init__(self):
+            self.next = None
+
+        def execute(self, sql, *p):
+            calls.append((sql, p))
+            if sql.startswith("SELECT SiteId FROM ta.Site"):
+                self.next = None
+            elif "INSERT INTO ta.Site" in sql:
+                self.next = 9
+            elif sql.startswith("SELECT SensorId FROM ta.Sensor WHERE SiteId"):
+                self.next = None
+            elif "INSERT INTO ta.Sensor" in sql:
+                self.next = 21
+
+        def fetchone(self):
+            return (self.next,) if self.next is not None else None
+
+    class S:
+        default_site = "Uploaded files"
+
+    sid = hw._sensor_id(Cur(), S(), "AHU 1 (channel 0) [Fahrenheit]", {"type": "Upload", "site_name": "La-Z-Boy Pickerington"}, "America/New_York")
+    assert sid == 21
+    site_insert = next(p for sql, p in calls if "INSERT INTO ta.Site" in sql)
+    assert site_insert[0] == "La-Z-Boy Pickerington"
+    assert not any("TOP (1) SensorId" in sql for sql, _ in calls)          # not "any site with this channel"
+    sensor_insert = next(p for sql, p in calls if "INSERT INTO ta.Sensor" in sql)
+    assert sensor_insert[0] == 9
+
+
+def test_all_sites_each_analysed_on_its_own(stacked):
+    """All sites: both sites in one request, but each with its own baseline - never mixed."""
+    from app import create_app
+    from app.routes.api import params_from
+    from app.services.extreme_change_engine import run_analysis
+    df = dl.read_table(stacked)
+    value = _value_col(df)
+    ts, vals = dl.extract_series(df, None, value, filters={"Site": dl.ALL, "SensorCategory": "AHU1 temperature"})
+    groups = dl.last_series_groups()
+    assert len(vals) == 140 and groups[:60] == ["La-Z-Boy Jensen Beach"] * 60 and groups[60:] == ["La-Z-Boy Pickerington"] * 80
+    assert "Site" in dl.last_categories()                                   # Site filter in the listing
+
+    c = create_app().test_client()
+    with open(stacked, "rb") as f:
+        up = c.post("/api/upload", data={"file": (io.BytesIO(f.read()), "stacked.xlsx")}, content_type="multipart/form-data").get_json()
+    base = {"token": up["token"], "value_column": value, "window": 12}
+    d = c.post("/api/analyze", json=dict(base, filters={"Site": dl.ALL})).get_json()
+    assert d["summary"]["row_count"] == 140 and [g["readings"] for g in d["summary"]["groups"]] == [60, 80]
+    assert "Site" in d["category_columns"] and d["info_columns"] == ["SensorCategory", "SensorID"]
+    assert [r["Site"] for r in d["rows"][59:61]] == ["La-Z-Boy Jensen Beach", "La-Z-Boy Pickerington"]
+
+    # the Pickerington part equals Pickerington analysed alone (Jensen Beach never enters its baseline)
+    e, ch, w = params_from(base)
+    alone = run_analysis(ts[60:], vals[60:], e, ch, w)
+    both = d["rows"][60:]
+    assert [round(r["UpperLimit"], 9) if r["UpperLimit"] is not None else None for r in both] == \
+        [None if pd_isna(x) else round(x, 9) for x in alone.table["UpperLimit"]]
+    single = c.post("/api/analyze", json=dict(base, filters={"Site": "La-Z-Boy Pickerington"})).get_json()
+    assert sum(bool(r["ExtremeFlag"]) for r in both) == sum(bool(r["ExtremeFlag"]) for r in single["rows"])
+
+    rep = c.post("/api/report", json=dict(base, filters={"Site": dl.ALL})).get_json()
+    assert rep["summary"]["row_count"] == 140
+    h = c.post("/api/history/save-analysis", json=dict(base, filters={"Site": dl.ALL}))
+    assert h.status_code in (400, 502)                                       # one site per history run (or history off)
+
+
+def pd_isna(x):
+    import math
+    return x is None or (isinstance(x, float) and math.isnan(x))
+
+
+def test_charts_name_each_site_and_sensor(stacked):
+    """summary.series + table.attrs say which site / SensorID each block is; the report chart
+    draws one coloured line per block (2D and 3D)."""
+    from app import create_app
+    from app.services import charts3d, report_generator as rg
+    c = create_app().test_client()
+    with open(stacked, "rb") as f:
+        up = c.post("/api/upload", data={"file": (io.BytesIO(f.read()), "stacked.xlsx")}, content_type="multipart/form-data").get_json()
+    value = next(col for col in up["columns"] if col.startswith(VALUE))
+    base = {"token": up["token"], "value_column": value, "window": 12}
+    d = c.post("/api/analyze", json=dict(base, filters={"Site": dl.ALL})).get_json()
+    s = d["summary"]["series"]
+    assert [x["group"] for x in s] == ["La-Z-Boy Jensen Beach", "La-Z-Boy Pickerington"]
+    assert s[0]["sensor_id"] == "60 sensor IDs" and s[1]["sensor_id"] == "8F21C6D0-11AA-4C3B-9E77-0A1B2CCCA62B"
+    assert [x["row_count"] for x in s] == [60, 80]
+    one = c.post("/api/analyze", json=dict(base, filters={"Site": "La-Z-Boy Pickerington"})).get_json()
+    assert one["summary"]["series"][0]["sensor_id"] == "8F21C6D0-11AA-4C3B-9E77-0A1B2CCCA62B"
+
+    # the chart blocks, from the result table the reports draw
+    from app.routes import api
+    df = dl.read_table(stacked)
+    ts, vals = dl.extract_series(df, None, value, filters={"Site": dl.ALL})
+    e, ch, w = api.params_from(base)
+    r = api.run_analysis(ts, vals, e, ch, w)
+    blocks = rg.series_blocks(r.table)
+    assert [(a, b) for a, b, _, _ in blocks] == [(0, 60), (60, 140)]
+    assert "SensorID 8F21C6D0" in blocks[1][2] and blocks[0][3] != blocks[1][3]
+    assert charts3d.analysis_chart(r.table, value, e)[:4] == b"\x89PNG"
+    assert rg.render_chart_png(r.table, value, e)[:4] == b"\x89PNG"
+    assert rg.series_blocks(r.table.iloc[:10]) == []                     # a cut table: plain single line
+
+
+def test_report_charts_split_results_files_by_site(stacked):
+    """AI / Excel reports read a results file with Site + SensorID columns (rows may be sorted by
+    time, which mixes the sites): each sensor gets its own colour and its SensorID in the label."""
+    import numpy as np
+    import pandas as pd
+    from app.services import charts3d, report_generator as rg
+    from app.routes import api
+    df = dl.read_table(stacked)
+    value = _value_col(df)
+    ts, vals = dl.extract_series(df, None, value, filters={"Site": dl.ALL})
+    r = api.run_analysis(ts, vals, *api.params_from({"value_column": value, "window": 12}))
+    ex = dl.last_extras()
+    t = r.table.loc[:, ~r.table.columns.duplicated(keep="last")].copy()   # as the page sends it
+    for col in ("Site", "SensorCategory", "SensorID"):
+        t[col] = ex[col]                                     # what the results file / listing export holds
+    t = t.sample(frac=1, random_state=1).reset_index(drop=True)           # any row order
+    ser = rg.frame_series(t)
+    assert [lab.split(" · ")[0] for lab, _, _ in ser] == list(dict.fromkeys(t["Site"]))
+    lab = dict((l.split(" · ")[0], l) for l, _, _ in ser)
+    assert lab["La-Z-Boy Pickerington"].endswith("SensorID 8F21C6D0-11AA-4C3B-9E77-0A1B2CCCA62B")
+    assert lab["La-Z-Boy Jensen Beach"].endswith("60 sensor IDs") and len({c for _, c, _ in ser}) == 2
+    assert sum(int(m.sum()) for _, _, m in ser) == len(t)
+    assert rg.frame_series(t.drop(columns=["Site", "SensorID"])) == []
+
+    # the three time-series charts of the AI reports draw with these columns
+    d = t.sort_values("Timestamp").reset_index(drop=True)
+    d["Timestamp"] = pd.to_datetime(d["Timestamp"])
+    for col in ("ExtremeFlag", "ConfirmedShiftFlag"):
+        d[col] = d[col].astype(bool)
+    f = {"daily_cycle": {"hourly": [{"hour": h, "typical": 70.0} for h in range(24)]}, "abnormalities": [], "data_gaps": [],
+         "location": "La-Z-Boy", "period_start": str(d.Timestamp.min()), "period_end": str(d.Timestamp.max()), "interval_minutes": 15}
+    assert charts3d.period_overview(d, f, "°F")[:4] == b"\x89PNG"
+    from app.services.report_xlsx import find_gaps, normalize
+    x = normalize(t)                                         # exactly what the Excel report draws from
+    gaps = find_gaps(x, 15.0)
+    assert charts3d.daily_overview(x, gaps, unit="°F")[:4] == b"\x89PNG"
+    assert charts3d.month_detail(x[x.Timestamp.dt.year == 2026], gaps, title="Oct 2026", unit="°F")[:4] == b"\x89PNG"
+
+
+def test_save_to_history_all_sites_saves_one_run_per_site(stacked, monkeypatch):
+    from app import create_app
+    from app.services import history_writer as hw2
+    saved = []
+
+    def fake_save(path, data, result, *a, **k):
+        saved.append((data["filters"], (result.summary.get("series") or [{}])[0], len(result.table)))
+        return {"run_id": 40 + len(saved), "status": "saving"}
+    monkeypatch.setattr(hw2, "is_enabled", lambda: True)
+    monkeypatch.setattr(hw2, "save_analysis", fake_save)
+    c = create_app().test_client()
+    with open(stacked, "rb") as f:
+        up = c.post("/api/upload", data={"file": (io.BytesIO(f.read()), "stacked.xlsx")}, content_type="multipart/form-data").get_json()
+    value = next(col for col in up["columns"] if col.startswith(VALUE))
+    base = {"token": up["token"], "value_column": value, "window": 12}
+    h = c.post("/api/history/save-analysis", json=dict(base, filters={"Site": dl.ALL, "SensorCategory": "AHU1 temperature"})).get_json()["history"]
+    assert h["run_ids"] == [41, 42] and h["run_id"] == 41
+    assert [r["label"] for r in h["runs"]] == ["La-Z-Boy Jensen Beach - AHU1 temperature", "La-Z-Boy Pickerington - AHU1 temperature"]
+    assert [x[0]["Site"] for x in saved] == ["La-Z-Boy Jensen Beach", "La-Z-Boy Pickerington"]
+    assert [x[2] for x in saved] == [60, 80]                              # each run: its own site only
+    assert saved[1][1]["sensor_id"] == "8F21C6D0-11AA-4C3B-9E77-0A1B2CCCA62B"   # kept in the run's SummaryJson
+    one = c.post("/api/history/save-analysis", json=dict(base, filters={"Site": "La-Z-Boy Pickerington"})).get_json()["history"]
+    assert one["run_id"] == 43 and "runs" not in one
+
+
+def test_history_report_names_the_sensor_in_its_colour(monkeypatch):
+    import json as _json
+    from tests.test_history_reader import FakeDb
+    from app.services import history_reader as hr, report_generator as rg
+    f = FakeDb()
+    summary = dict(f.res.summary, series=[{"group": "La-Z-Boy Pickerington", "sensor_id": "FFEF4075", "row_count": 1}])
+    orig = f.query
+
+    def q(sql, *p):
+        rows = orig(sql, *p)
+        if "WHERE ar.AnalysisRunId = ?" in sql:
+            for r in rows:
+                r["SummaryJson"] = _json.dumps(summary, default=str); r["SiteName"] = "La-Z-Boy Pickerington"
+        return rows
+    monkeypatch.setattr(hr, "_query", q)
+    rep = hr.build_report(7, color_index=1)
+    assert rep["run"]["sensor_id"] == "FFEF4075" and rep["run"]["color"] == rg.SERIES_COLORS[1]
+    blocks = rg.series_blocks(rep["table"])
+    assert blocks == [(0, len(rep["table"]), "La-Z-Boy Pickerington · SensorID FFEF4075", rg.SERIES_COLORS[1])]
+
+
+def test_due_diligence_and_evaluation_check_each_sensor_on_its_own(stacked):
+    """All sites: the independent recalculation, data checks and scores run per sensor (as analysed),
+    so two sensors never show up as calculation differences or duplicate timestamps."""
+    from app.routes import api
+    from app.services.app_evaluation import evaluate
+    from app.services.due_diligence import build_due_diligence
+    from app.services.extreme_change_engine import split_by_group
+    df = dl.read_table(stacked)
+    value = _value_col(df)
+    ts, vals = dl.extract_series(df, None, value, filters={"Site": dl.ALL})
+    e, ch, w = api.params_from({"value_column": value, "window": 12})
+    r = api.run_analysis(ts, vals, e, ch, w)
+    parts = split_by_group(ts, vals, r)
+    assert [len(p[2]) for p in parts] == [60, 80] and "SensorID 8F21C6D0" in parts[1][0]
+    _, dd = build_due_diligence(ts, vals, r, e, ch, w, units="°F")
+    assert dd["calculations_ok"] and dd["differences"] == 0
+    assert not any("uplicate" in f["title"] for f in dd["findings_list"])
+    m = evaluate(ts, vals, r, e, ch, w, "°F")
+    assert m["scores"]["Calculation accuracy"][0] == 10 and len(m["per_sensor"]) == 2
+    assert m["readings"] == len(r.table) and "La-Z-Boy Jensen Beach" in m["scores"]["Forecasting"][1]
+    # one site: unchanged single evaluation
+    ts1, v1 = dl.extract_series(df, None, value, filters={"Site": "La-Z-Boy Pickerington"})
+    r1 = api.run_analysis(ts1, v1, e, ch, w)
+    assert split_by_group(ts1, v1, r1) == [] and "per_sensor" not in evaluate(ts1, v1, r1, e, ch, w, "°F")
+
+
+def test_history_summary_chart_has_every_sensor_in_run_order(monkeypatch):
+    import json as _json
+    from tests.test_history_reader import FakeDb
+    from app.services import history_reader as hr, report_generator as rg
+    f = FakeDb()
+    sites = {13: ("La-Z-Boy Pickerington", "FFEF4075"), 14: ("La-Z-Boy Jensen Beach", "0D67DB89")}
+    orig = f.query
+
+    def q(sql, *p):
+        if "WHERE ar.AnalysisRunId = ?" in sql:
+            rid = p[0]
+            rows = orig(sql, 7)
+            for r in rows:
+                r.update(AnalysisRunId=rid, SiteName=sites[rid][0],
+                         SummaryJson=_json.dumps({"series": [{"group": sites[rid][0], "sensor_id": sites[rid][1]}]}))
+            return rows
+        return orig(sql, *((7,) + p[1:])) if "FROM ta.AnalysisResult" in sql else orig(sql, *p)
+    monkeypatch.setattr(hr, "_query", q)
+    calls = []
+    real = rg.render_chart_png
+    monkeypatch.setattr(rg, "render_chart_png", lambda t, v, e: calls.append(rg.series_blocks(t)) or real(t, v, e))
+    out = hr.summary_chart([14, 13])
+    assert [g["run_id"] for g in out["runs"]] == [13, 14]                     # run-number order
+    assert [g["color"] for g in out["runs"]] == rg.SERIES_COLORS[:2]          # 13 blue, 14 green
+    assert [b[2] for b in calls[0]] == ["La-Z-Boy Pickerington · SensorID FFEF4075", "La-Z-Boy Jensen Beach · SensorID 0D67DB89"]
+    assert out["chart_png"][:4] == b"\x89PNG"
+    import pytest as _pt
+    with _pt.raises(hr.HistoryReadError):
+        hr.summary_chart([13])
+
+
+def test_history_summary_rows_put_every_sensor_on_one_time_line():
+    import pandas as pd
+    from app.services import history_reader as hr
+    t1 = pd.DataFrame({"Timestamp": pd.date_range("2025-01-01 00:02", periods=8, freq="15min"), "Value": range(8),
+                       "ExtremeFlag": [False] * 7 + [True], "State": ["Normal"] * 7 + ["Persistent"]})
+    t2 = pd.DataFrame({"Timestamp": pd.date_range("2025-01-01 00:31", periods=8, freq="15min"), "Value": [50.0] * 8,
+                       "ExtremeFlag": [True] + [False] * 7, "State": ["Extreme triggered"] + ["Normal"] * 7})
+    rows, series = hr._combined_rows([t1, t2], [{"group": "Pickerington", "color": "#1f6feb", "run_id": 13, "sensor_id": "FF"},
+                                                {"group": "Jensen Beach", "color": "#0ca678", "run_id": 14, "sensor_id": "0D"}])
+    assert [s["value"] for s in series] == ["Value (Pickerington)", "Value (Jensen Beach)"]
+    times = [r["Timestamp"] for r in rows]
+    assert times == sorted(times) and len(rows) == 10                  # 15-minute grid, both runs on it
+    both = [r for r in rows if r["Value (Pickerington)"] is not None and r["Value (Jensen Beach)"] is not None]
+    assert len(both) == 6
+    assert rows[2]["ExtremeFlag"] and rows[2]["State"] == "Extreme triggered"   # Jensen Beach's first reading (00:30)
+    assert rows[7]["State"] == "Persistent"                                      # Pickerington's last (01:45)
