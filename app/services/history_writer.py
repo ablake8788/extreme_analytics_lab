@@ -42,6 +42,13 @@ RESULT_COLUMNS = [
     "MaterialityScore", "MeanZ_event", "MovingAverage", "PersistenceCount", "ROC", "ROC_MeanBaseline",
     "ROC_StdDev", "ROC_ZScore", "RollingStdDev", "State", "UpperLimit", "ZScore", "TimeGap_min", "Day/Night",
 ]
+OUTSIDE_COLUMN = "OutsideTemperature"   # stg/ta.AnalysisResult column (schema 1.2) for the outside temperature
+# step 2 / file columns kept on ta.Sensor (schema 1.2): normalised file column name -> ta.Sensor column
+SENSOR_META = {"sensorid": "SensorExternalId", "sensorcategory": "SensorCategory", "sensorlocation": "SensorLocation",
+               "location": "SensorLocation", "networkid": "NetworkId", "customer": "Customer",
+               "customername": "Customer", "address": "Address"}
+_META_SIZES = {"SensorExternalId": 64, "SensorCategory": 100, "SensorLocation": 300, "NetworkId": 64,
+               "Customer": 150, "Address": 300}
 _UNITS = {"fahrenheit": ("Temperature", "°F"), "celsius": ("Temperature", "°C"), "kelvin": ("Temperature", "K"),
           "percent": ("Percent", "%"), "%": ("Percent", "%"), "%rh": ("Humidity", "%RH"),
           "psi": ("Pressure", "psi"), "pa": ("Pressure", "Pa"), "kw": ("Power", "kW"), "kwh": ("Energy", "kWh"),
@@ -219,6 +226,63 @@ def _first(cur):
     return None if row is None else row[0]
 
 
+# ------------------------------------------------------------------ schema version
+def schema_v12(cur) -> bool:
+    """True when the database has the 1.2 columns (03_upgrade_history_v1_2.sql). Older databases
+    keep working: the outside temperature and sensor details are then only in the results CSV."""
+    try:
+        cur.execute("SELECT COL_LENGTH('ta.AnalysisResult', 'OutsideTemperature')")
+        return _first(cur) is not None
+    except Exception:
+        return False
+
+
+def _norm(name) -> str:
+    return "".join(ch for ch in str(name).lower() if ch.isalnum())
+
+
+def sensor_meta(path: Path, sheet: str, filters: dict | None, summary: dict | None = None) -> dict:
+    """Customer / Address / Network Id / Sensor location / SensorCategory / SensorID of the analysed
+    readings (the file's columns, one value each in the step 2 choice) -> {ta.Sensor column: value}."""
+    out = {}
+    try:
+        from app.services.data_loader import group_combos, read_sheet, read_table
+        df = read_sheet(str(path), sheet) if sheet else read_table(str(path))
+        want = {str(k): str(v) for k, v in (filters or {}).items() if v not in (None, "")}
+        combos = [c["values"] for c in group_combos(df)
+                  if all(str(c["values"].get(k, v)) == v for k, v in want.items())]
+        if combos:
+            for name in combos[0]:
+                col = SENSOR_META.get(_norm(name))
+                vals = {str(c.get(name)).strip() for c in combos if c.get(name) not in (None, "")}
+                if col and len(vals) == 1 and col not in out:
+                    out[col] = vals.pop()[:_META_SIZES[col]]
+        for name in df.columns:                  # a column with one value in the whole file (no step 2 list)
+            col = SENSOR_META.get(_norm(name))
+            if col and col not in out and df[name].dtype == object:
+                vals = df[name].dropna().astype(str).str.strip()
+                vals = set(vals[vals != ""])
+                if len(vals) == 1:
+                    out[col] = vals.pop()[:_META_SIZES[col]]
+    except Exception as exc:   # details are a bonus - never stop a save for them
+        log.info("History: sensor details not read: %s", exc)
+    if "SensorExternalId" not in out:
+        series = (summary or {}).get("series") or []
+        sid = str((series[0] if len(series) == 1 else {}).get("sensor_id") or "").strip()
+        if sid and "sensor" not in sid.lower():
+            out["SensorExternalId"] = sid[:64]
+    return out
+
+
+def outside_values(extras, n: int) -> tuple[str | None, list | None]:
+    """(column name, values) of the outside temperature in the listing extras (aligned with the table)."""
+    from app.services.data_loader import is_reference_name
+    for name, vals in (extras or {}).items():
+        if is_reference_name(name) and vals is not None and len(vals) == n and any(v is not None for v in vals):
+            return str(name), list(vals)
+    return None, None
+
+
 # ------------------------------------------------------------------ site / sensor / file
 def _site_id(cur, name: str, tz: str) -> int:
     cur.execute("SELECT SiteId FROM ta.Site WHERE SiteName = ?", name)
@@ -238,31 +302,52 @@ def _file_site(extras) -> str | None:
     return None
 
 
-def _sensor_id(cur, settings, value_column: str, origin: dict, timezone: str | None) -> int:
+def _sensor_id(cur, settings, value_column: str, origin: dict, timezone: str | None,
+               meta: dict | None = None, v12: bool = False) -> int:
+    """The ta.Sensor of the analysed readings (found or added). With schema 1.2 a file's SensorID
+    tells apart two sensors with the same channel at one site, and the sensor's details are kept."""
     channel, unit = split_channel(value_column)
     channel = channel[:150]
+    meta = dict(meta or {}) if v12 else {}
+    ext = meta.get("SensorExternalId")
     live = origin.get("type") == "Live"
     if live:
         site = _site_id(cur, (origin.get("site_name") or origin.get("site_id") or "Live")[:100],
                         origin.get("timezone") or timezone or "UTC")
-        cur.execute("SELECT SensorId FROM ta.Sensor WHERE SiteId = ? AND ChannelName = ?", site, channel)
     elif origin.get("site_name"):   # an uploaded file with a Site column: that site's sensor
         site = _site_id(cur, str(origin["site_name"])[:100], origin.get("timezone") or timezone or "UTC")
+    else:
+        site = None
+    if ext:                          # the file's SensorID: exactly that sensor
+        if site is None:
+            cur.execute("SELECT TOP (1) SensorId FROM ta.Sensor WHERE ChannelName = ? AND SensorExternalId = ? "
+                        "ORDER BY SensorId", channel, ext)
+        else:
+            cur.execute("SELECT SensorId FROM ta.Sensor WHERE SiteId = ? AND ChannelName = ? AND SensorExternalId = ?",
+                        site, channel, ext)
+    elif site is not None:
         cur.execute("SELECT SensorId FROM ta.Sensor WHERE SiteId = ? AND ChannelName = ?", site, channel)
     else:   # an uploaded file: reuse a known sensor with this channel name (any site)
         cur.execute("SELECT TOP (1) SensorId FROM ta.Sensor WHERE ChannelName = ? ORDER BY SensorId", channel)
-        site = None
     sid = _first(cur)
     if sid is not None:
+        if meta:                     # fill in details the sensor does not have yet
+            cols = [c for c in meta if c != "SensorExternalId"]
+            if cols:
+                cur.execute("UPDATE ta.Sensor SET " + ", ".join(f"{c} = COALESCE({c}, ?)" for c in cols)
+                            + " WHERE SensorId = ?", *[meta[c] for c in cols], int(sid))
         return int(sid)
     if site is None:
         site = _site_id(cur, settings.default_site or "Uploaded files", timezone or "UTC")
     unit = unit or (origin.get("units") or "")
     measurement, symbol = _UNITS.get(unit.strip().lower(), (origin.get("quantity") or "Value", None))
     equipment = origin.get("equipment") or _equipment(channel)
-    cur.execute("INSERT INTO ta.Sensor (SiteId, EquipmentName, ChannelName, Measurement, UnitName, UnitSymbol) "
-                "OUTPUT INSERTED.SensorId VALUES (?, ?, ?, ?, ?, ?)",
-                site, equipment[:100], channel, (measurement or "Value")[:50], unit[:30] or None, symbol)
+    extra = list(meta)
+    cur.execute("INSERT INTO ta.Sensor (SiteId, EquipmentName, ChannelName, Measurement, UnitName, UnitSymbol"
+                + "".join(f", {c}" for c in extra) + ") OUTPUT INSERTED.SensorId VALUES ("
+                + ", ".join(["?"] * (6 + len(extra))) + ")",
+                site, equipment[:100], channel, (measurement or "Value")[:50], unit[:30] or None, symbol,
+                *[meta[c] for c in extra])
     return int(_first(cur))
 
 
@@ -305,6 +390,9 @@ class _Job:
     gaps: dict | None
     file_label: str
     filters: dict | None = None        # Site / SensorCategory chosen at step 2 (files with several)
+    v12: bool = False                  # the database has the 1.2 columns (outside temperature ...)
+    outside_column: str | None = None  # 'Outside Temperature [Fahrenheit]' when the file has one
+    outside: list | None = None        # its value at each row of table
 
 
 def save_analysis(path, data: dict, result, ext_params, chg_params, weights, gaps=None, extras=None,
@@ -334,10 +422,14 @@ def save_analysis(path, data: dict, result, ext_params, chg_params, weights, gap
         header = {"columns": origin.get("columns"), "value_column": value_column,
                   "timestamp_column": data.get("timestamp_column") or None}
         info = build_info()
+        filters = data.get("filters") if isinstance(data.get("filters"), dict) else None
+        outside_col, outside = outside_values(extras, len(result.table))
         cn = _connect(settings)
         try:
             cur = cn.cursor()
-            sensor = _sensor_id(cur, settings, value_column, origin, tz)
+            v12 = schema_v12(cur)
+            meta = sensor_meta(path, sheet, filters, summary) if v12 and origin.get("type") != "Live" else {}
+            sensor = _sensor_id(cur, settings, value_column, origin, tz, meta, v12)
             sfid, load_raw = _source_file(cur, sensor, path, origin, sheet, header)
             params = {k: v for k, v in data.items() if k != "token"}
             date_from, date_to = _dt(data.get("date_from")), _dt(data.get("date_to"))
@@ -349,8 +441,9 @@ def save_analysis(path, data: dict, result, ext_params, chg_params, weights, gap
                 "PercentileP, K_IQR, RocWindow, RocBaselineWindow, RocK, FrequencyWindow, FrequencyMinCount, "
                 "W_Magnitude, W_Duration, W_Frequency, MaxGapMinutes, SkippedReadings, ReadingsInFile, "
                 "ParametersJson, SummaryJson, AppBuild, AppVersion, GitCommit"
-                + (", RunBy" if user else "") + ") OUTPUT INSERTED.AnalysisRunId VALUES ("
-                + ", ".join(["?"] * (34 + (1 if user else 0))) + ")",
+                + (", RunBy" if user else "") + (", FiltersJson, OutsideColumn" if v12 else "")
+                + ") OUTPUT INSERTED.AnalysisRunId VALUES ("
+                + ", ".join(["?"] * (34 + (1 if user else 0) + (2 if v12 else 0))) + ")",
                 sfid, sensor, (sheet or None) and sheet[:128], (data.get("timestamp_column") or None) and data["timestamp_column"][:150],
                 value_column[:150],
                 date_from, date_to, str(ext_params.baseline_method)[:20], int(ext_params.window),
@@ -365,7 +458,8 @@ def save_analysis(path, data: dict, result, ext_params, chg_params, weights, gap
                 _plain(info.get("build")) if str(info.get("build", "")).isdigit() else None,
                 (str(info.get("version"))[:20] if info.get("version") else None),
                 (str(info.get("commit"))[:40] if info.get("commit") else None),
-                *([user[:128]] if user else []))
+                *([user[:128]] if user else []),
+                *([_json(filters) if filters else None, (outside_col or "")[:150] or None] if v12 else []))
             run_id = int(_first(cur))
             cn.commit()
         finally:
@@ -379,7 +473,7 @@ def save_analysis(path, data: dict, result, ext_params, chg_params, weights, gap
     job = _Job(settings, run_id, sfid, load_raw, path, sheet, data.get("timestamp_column") or None,
                value_column, result.table.copy(), day_night, gaps,
                _results_name(result.table, origin.get("filename") or path.stem),
-               data.get("filters") if isinstance(data.get("filters"), dict) else None)
+               filters, v12, outside_col, outside)
     if settings.background:
         t = threading.Thread(target=_run_job, args=(job,), name=f"history-run-{run_id}", daemon=True)
         _threads.append(t)
@@ -482,7 +576,7 @@ def _drain(cur) -> None:
 
 def raw_rows(job: _Job) -> list[tuple]:
     """The whole file's readings of the chosen column, as stg.RawReading rows (text)."""
-    from app.services.data_loader import extract_series, last_meta, read_sheet, read_table
+    from app.services.data_loader import extract_series, last_extras, last_meta, read_sheet, read_table
     df = read_sheet(str(job.path), job.sheet) if job.sheet else read_table(str(job.path))
     times, values = extract_series(df, job.timestamp_column, job.value_column, filters=job.filters)
     meta = last_meta() or {}
@@ -491,6 +585,7 @@ def raw_rows(job: _Job) -> list[tuple]:
     ctx = meta.get("context") or {}
     tz_col = next((c for c in ctx if str(c).strip().lower() in ("timezone", "time zone", "tz")), None)
     dn_col = next((c for c in ctx if _is_day_night(c)), None)
+    _, outside = outside_values(last_extras(), len(values)) if job.v12 else (None, None)
     rows, seen = [], set()
     for i, (t, v) in enumerate(zip(times, values)):
         ts = pd.Timestamp(t) if t is not None and not (isinstance(t, float) and math.isnan(t)) else None
@@ -504,7 +599,8 @@ def raw_rows(job: _Job) -> list[tuple]:
                      (str(ctx[tz_col][i])[:64] if tz_col and ctx[tz_col][i] is not None else None),
                      (str(int(round(utc[i]))) if utc and utc[i] is not None else None),
                      (_day_night(ctx[dn_col][i]) if dn_col else None),
-                     _value_text(v)))
+                     _value_text(v),
+                     *([_value_text(outside[i]) if outside else None] if job.v12 else [])))
     return rows
 
 
@@ -512,7 +608,8 @@ def _load_raw(cur, job: _Job) -> None:
     rows = raw_rows(job)
     cur.execute("DELETE FROM stg.RawReading WHERE SourceFileId = ?", job.source_file_id)
     _many(cur, "INSERT INTO stg.RawReading (SourceFileId, SourceRowNumber, DateText, TimeText, TimezoneText, "
-               "EpochText, DayNightText, ValueText) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+               "EpochText, DayNightText, ValueText" + (", OutsideTempText" if job.v12 else "") + ") VALUES ("
+               + ", ".join(["?"] * (9 if job.v12 else 8)) + ")", rows)
     cur.execute("EXEC ta.usp_LoadRawReadings @SourceFileId = ?", job.source_file_id)
     _drain(cur)
 
@@ -525,7 +622,11 @@ def results_frame(job: _Job) -> pd.DataFrame:
     for c in RESULT_COLUMNS:
         if c not in t.columns:
             t[c] = None
-    return t[RESULT_COLUMNS]
+    cols = list(RESULT_COLUMNS)
+    if job.outside_column and job.outside is not None and len(job.outside) == len(t):
+        t[job.outside_column] = [_num(v) for v in job.outside]      # results CSV: the file's own column name
+        cols.append(job.outside_column)
+    return t[cols]
 
 
 def _load_results(cur, job: _Job) -> None:
@@ -537,14 +638,18 @@ def _load_results(cur, job: _Job) -> None:
                 "OUTPUT INSERTED.ResultFileId VALUES (?, ?, 'all', ?, ?, ?)",
                 job.run_id, job.file_label[:260], len(data), _sha(data), data)
     rfid = int(_first(cur))
-    cols = ", ".join(f"[{c}]" for c in RESULT_COLUMNS)
+    names = list(RESULT_COLUMNS) + ([OUTSIDE_COLUMN] if job.v12 else [])
+    cols = ", ".join(f"[{c}]" for c in names)
+    has_out = len(frame.columns) > len(RESULT_COLUMNS)
     rows = []
     for n, rec in enumerate(frame.itertuples(index=False, name=None), start=1):
-        vals = [_text(v) for v in rec]
+        vals = [_text(v) for v in rec[:len(RESULT_COLUMNS)]]
         vals[1] = _value_text(rec[1])                       # Value -> DECIMAL(12,4)
+        if job.v12:
+            vals.append(_value_text(rec[-1]) if has_out else None)
         rows.append((rfid, n, *vals))
     _many(cur, f"INSERT INTO stg.AnalysisResult (ResultFileId, SourceRowNumber, {cols}) VALUES ("
-               + ", ".join(["?"] * (2 + len(RESULT_COLUMNS))) + ")", rows)
+               + ", ".join(["?"] * (2 + len(names))) + ")", rows)
     cur.execute("EXEC ta.usp_LoadAnalysisResults @ResultFileId = ?", rfid)
     _drain(cur)
 

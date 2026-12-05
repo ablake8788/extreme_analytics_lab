@@ -583,7 +583,8 @@
         window.ChartExplorer.create(h('[data-hi=cx]'), d.rows, {
           title: `${d.run.site || 'Run #' + d.run.id}`, color: d.run.color || '',
           note: `${id.slice(3)}${id ? ' · ' : ''}${fmtN(d.rows.length)} readings, ${fmtN((d.summary || {}).extreme_periods)} extreme`,
-          valueLabel: d.run.value_column || '', sourceName: d.file_base || d.run.file || '' });
+          valueLabel: d.run.value_column || '', sourceName: d.file_base || d.run.file || '',
+          ref: d.run.reference_column || '' });
       } catch (e) { h('[data-hi=cx]').textContent = 'Interactive chart not available: ' + (e.message || e); }
     }
     }

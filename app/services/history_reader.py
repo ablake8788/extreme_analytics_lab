@@ -19,7 +19,7 @@ from decimal import Decimal
 
 import pandas as pd
 
-from app.services.history_writer import RESULT_COLUMNS
+from app.services.history_writer import OUTSIDE_COLUMN, RESULT_COLUMNS
 
 PERIODS = {   # run-date choices for the History tab: key -> label
     "today": "Today", "7d": "Last 7 days", "30d": "Last 30 days", "month": "This month",
@@ -192,9 +192,26 @@ def run_periods(run_id: int) -> dict:
 
 
 # ------------------------------------------------------------------ one run
-def run_info(run_id: int) -> dict:
+def schema_v12() -> bool:
+    """The database has the 1.2 columns (outside temperature, sensor details)."""
+    try:
+        rows = _query("SELECT COL_LENGTH('ta.AnalysisResult', 'OutsideTemperature') AS N")
+    except HistoryReadError:
+        raise
+    except Exception:
+        return False
+    return bool(rows) and rows[0].get("N") is not None
+
+
+V12_RUN_COLUMNS = ("ar.OutsideColumn, ar.FiltersJson, se.SensorExternalId, se.SensorCategory, se.SensorLocation, "
+                   "se.NetworkId, se.Customer, se.Address, ")
+
+
+def run_info(run_id: int, v12: bool | None = None) -> dict:
+    v12 = schema_v12() if v12 is None else v12
     rows = _query(
         "SELECT ar.AnalysisRunId, ar.RunAtUtc, ar.RunBy, ar.Status, ar.ValueColumn, ar.ParametersJson, "
+        + (V12_RUN_COLUMNS if v12 else "") +
         "ar.SummaryJson, ar.MaxGapMinutes, ar.AppBuild, si.SiteName, se.ChannelName, se.UnitSymbol, sf.FileName "
         "FROM ta.AnalysisRun AS ar "
         "JOIN ta.SourceFile AS sf ON sf.SourceFileId = ar.SourceFileId "
@@ -204,7 +221,7 @@ def run_info(run_id: int) -> dict:
     if not rows:
         raise HistoryReadError(f"Run #{run_id} is not in the history database.")
     r = rows[0]
-    for key in ("ParametersJson", "SummaryJson"):
+    for key in ("ParametersJson", "SummaryJson", "FiltersJson"):
         try:
             r[key] = json.loads(r[key]) if r.get(key) else {}
         except (TypeError, ValueError):
@@ -212,16 +229,23 @@ def run_info(run_id: int) -> dict:
     return r
 
 
-def load_table(run_id: int, start: date | None = None, end: date | None = None) -> pd.DataFrame:
-    """The saved results of a run (optionally [start, end)) in the engine's table layout."""
+def load_table(run_id: int, start: date | None = None, end: date | None = None, outside: bool = False) -> pd.DataFrame:
+    """The saved results of a run (optionally [start, end)) in the engine's table layout.
+    outside: also the saved outside temperature (schema 1.2) - in table.attrs["reference"] like a live
+    analysis, so the charts, section 2b and the facts are the same; label from the run's OutsideColumn."""
+    names = list(RESULT_COLUMNS) + ([OUTSIDE_COLUMN] if outside else [])
     cols = ", ".join("a.ReadingTime AS [Timestamp]" if c == "Timestamp" else
-                     "a.DayNight AS [Day/Night]" if c == "Day/Night" else f"a.[{c}]" for c in RESULT_COLUMNS)
+                     "a.DayNight AS [Day/Night]" if c == "Day/Night" else f"a.[{c}]" for c in names)
     a = datetime(start.year, start.month, start.day) if start else None
     b = datetime(end.year, end.month, end.day) if end else None
     rows = _query(f"SELECT {cols} FROM ta.AnalysisResult AS a WHERE a.AnalysisRunId = ? "
                   "AND (? IS NULL OR a.ReadingTime >= ?) AND (? IS NULL OR a.ReadingTime < ?) "
                   "ORDER BY a.RowNumber", int(run_id), a, a, b, b)
-    t = pd.DataFrame(rows, columns=RESULT_COLUMNS)
+    t = pd.DataFrame(rows, columns=names)
+    ref = None
+    if outside:
+        ref = [None if v is None or (isinstance(v, float) and math.isnan(v)) else round(float(v), 4)
+               for v in t.pop(OUTSIDE_COLUMN)]
     for c in t.columns:
         if c in ("Timestamp", "EventStartTime", "EventEndTime"):
             t[c] = pd.to_datetime(t[c], errors="coerce")
@@ -229,7 +253,27 @@ def load_table(run_id: int, start: date | None = None, end: date | None = None) 
             t[c] = t[c].map(lambda v: bool(v) if v is not None and not (isinstance(v, float) and math.isnan(v)) else False)
         elif c not in ("State", "ExtremeDirection", "Day/Night"):
             t[c] = pd.to_numeric(t[c].map(lambda v: float(v) if isinstance(v, Decimal) else v), errors="coerce")
+    if ref is not None and any(v is not None for v in ref):
+        t.attrs["reference"] = {"label": "Outside temperature", "values": ref}
     return t
+
+
+def _attach_outside(t: pd.DataFrame, info: dict) -> None:
+    """The red line's name: the outside temperature column of the analysed file."""
+    ref = t.attrs.get("reference")
+    if ref:
+        ref["label"] = info.get("OutsideColumn") or ref["label"]
+
+
+def _series_group(info: dict, t: pd.DataFrame, summary: dict, color_index: int) -> dict:
+    """The chart's series name as the analysis showed it (saved in the run's summary), else Site + SensorID."""
+    from app.services.report_generator import SERIES_COLORS
+    saved = (info.get("SummaryJson") or {}).get("series") or [{}]
+    one = saved[0] if len(saved) == 1 else {}
+    sensor_id = str(one.get("sensor_id") or info.get("SensorExternalId") or "")
+    return {"group": one.get("group") or info.get("SiteName") or "", "sensor_id": sensor_id, "row_count": len(t),
+            "extreme_periods": int(summary.get("extreme_periods", 0) if summary else t["ExtremeFlag"].sum()),
+            "color": SERIES_COLORS[int(color_index or 0) % len(SERIES_COLORS)]}
 
 
 def gap_count(run_id: int, start: date | None, end: date | None) -> int:
@@ -262,6 +306,9 @@ def summary_from_table(t: pd.DataFrame, saved: dict, ext_params, skipped: int, w
     }
     if whole and saved and saved.get("readings_in_file"):
         out["readings_in_file"] = int(saved["readings_in_file"])
+    series = (saved or {}).get("series")
+    if isinstance(series, list) and len(series) == 1 and isinstance(series[0], dict):   # as the analysis showed it
+        out["series"] = [dict(series[0], row_count=out["row_count"], extreme_periods=out["extreme_periods"])]
     return out
 
 
@@ -272,7 +319,8 @@ def build_report(run_id: int, start: date | None = None, end: date | None = None
     from app.routes.api import params_from
     from app.services.report_generator import generate_markdown_report, render_chart_png
 
-    info = run_info(run_id)
+    v12 = schema_v12()
+    info = run_info(run_id, v12)
     params = info.get("ParametersJson") or {}
     ext_params, chg_params, weights = params_from(params)
     if info.get("MaxGapMinutes") is not None and "max_gap_minutes" not in params:
@@ -280,7 +328,8 @@ def build_report(run_id: int, start: date | None = None, end: date | None = None
             ext_params.max_gap_minutes = float(info["MaxGapMinutes"])
         except (AttributeError, TypeError, ValueError):
             pass
-    t = load_table(run_id, start, end)
+    t = load_table(run_id, start, end, outside=v12)
+    _attach_outside(t, info)
     if len(t) < 2:
         raise HistoryReadError("No saved readings in this period - choose another period.")
     whole = start is None and end is None
@@ -288,12 +337,10 @@ def build_report(run_id: int, start: date | None = None, end: date | None = None
     summary = summary_from_table(t, info.get("SummaryJson") or {}, ext_params, skipped, whole)
     value_column = info.get("ValueColumn") or params.get("value_column") or "Value"
     from app.services.report_generator import SERIES_COLORS
-    saved_series = ((info.get("SummaryJson") or {}).get("series") or [{}])
-    sensor_id = str((saved_series[0] if len(saved_series) == 1 else {}).get("sensor_id") or "")
     # the chart names the site and SensorID in its colour (as the analysis did)
-    t.attrs["series_groups"] = [{"group": info.get("SiteName") or "", "sensor_id": sensor_id, "row_count": len(t),
-                                 "extreme_periods": summary.get("extreme_periods", 0),
-                                 "color": SERIES_COLORS[int(color_index or 0) % len(SERIES_COLORS)]}]
+    group = _series_group(info, t, summary, color_index)
+    sensor_id = group["sensor_id"]
+    t.attrs["series_groups"] = [group]
     source = info.get("FileName") or ""
     chart = render_chart_png(t, value_column, ext_params)
     markdown = generate_markdown_report(t, summary, ext_params, chg_params, value_column=value_column,
@@ -310,7 +357,10 @@ def build_report(run_id: int, start: date | None = None, end: date | None = None
         "run": {"id": int(run_id), "site": info.get("SiteName"), "sensor": info.get("ChannelName"),
                 "units": info.get("UnitSymbol"), "file": source, "value_column": value_column,
                 "sensor_id": sensor_id, "color": SERIES_COLORS[int(color_index or 0) % len(SERIES_COLORS)],
-                "run_at": _local(info.get("RunAtUtc")), "by": info.get("RunBy")},
+                "run_at": _local(info.get("RunAtUtc")), "by": info.get("RunBy"),
+                "reference_column": (t.attrs.get("reference") or {}).get("label"),
+                "details": {k: info.get(k) for k in ("Customer", "Address", "NetworkId", "SensorLocation",
+                                                      "SensorCategory") if info.get(k)}},
         "table": t, "summary": summary, "ext_params": ext_params, "chg_params": chg_params,
         "chart_png": chart, "markdown": markdown,
         "first": str(first)[:19], "last": str(last)[:19],
@@ -330,20 +380,21 @@ def summary_chart(run_ids: list, start: date | None = None, end: date | None = N
         raise HistoryReadError("Tick at least two runs for a summary chart.")
     tables, groups, value_column, ext_params = [], [], "Value", None
     first, last = None, None
+    v12 = schema_v12()
     for k, rid in enumerate(ids):
-        info = run_info(rid)
+        info = run_info(rid, v12)
         params = info.get("ParametersJson") or {}
         if ext_params is None:
             ext_params, _, _ = params_from(params)
             value_column = info.get("ValueColumn") or params.get("value_column") or "Value"
-        t = load_table(rid, start, end)
+        t = load_table(rid, start, end, outside=v12)
+        _attach_outside(t, info)
         if not len(t):
             continue
-        saved = ((info.get("SummaryJson") or {}).get("series") or [{}])
-        sid = str((saved[0] if len(saved) == 1 else {}).get("sensor_id") or "")
-        groups.append({"group": info.get("SiteName") or f"Run #{rid}", "sensor_id": sid, "row_count": len(t),
-                       "extreme_periods": int(t["ExtremeFlag"].sum()), "color": SERIES_COLORS[k % len(SERIES_COLORS)],
-                       "run_id": rid})
+        g = _series_group(info, t, None, k)
+        g["group"] = g["group"] or f"Run #{rid}"
+        g["run_id"] = rid
+        groups.append(g)
         tables.append(t)
         ts = t["Timestamp"].dropna()
         if len(ts):
@@ -353,6 +404,10 @@ def summary_chart(run_ids: list, start: date | None = None, end: date | None = N
         raise HistoryReadError("Only one of these runs has readings in this period - no summary chart.")
     table = pd.concat(tables, ignore_index=True)
     table.attrs["series_groups"] = groups
+    refs = [t.attrs.get("reference") for t in tables]
+    if any(refs):          # each run's outside temperature in its own lane (as the analysis of "All sites")
+        vals = [v for t, r in zip(tables, refs) for v in ((r or {}).get("values") or [None] * len(t))]
+        table.attrs["reference"] = {"label": next(r["label"] for r in refs if r), "values": vals}
     png = render_chart_png(table, value_column, ext_params)
     out = {"chart_png": png, "runs": groups, "first": str(first)[:19], "last": str(last)[:19], "value_column": value_column}
     if include_rows:

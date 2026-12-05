@@ -22,6 +22,7 @@ class FakeDb:
         self.commits = 0
         self.connects = 0
         self.fail_on: str | None = None   # substring of a statement that raises
+        self.v12 = True                   # schema 1.2 (outside temperature, sensor details)
 
     def rows(self, table):
         return self.tables.setdefault(table, [])
@@ -77,6 +78,9 @@ class FakeCursor:
         self._check(sql)
         sql = " ".join(sql.split())
         self._result = []
+        if sql.startswith("SELECT COL_LENGTH("):
+            self._result = [(8 if self.db.v12 else None,)]
+            return self
         m = _INSERT.match(sql)
         if m:
             table, cols, out, values = m.groups()

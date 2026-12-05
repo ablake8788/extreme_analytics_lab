@@ -27,6 +27,8 @@ if (Test-Path "info_main\reference") {
     New-Item -ItemType Directory (Join-Path $stage "info_main") -Force | Out-Null
     Copy-Item "info_main\reference" -Destination (Join-Path $stage "info_main") -Recurse -Force
 }
+# SQL scripts of the history database (create / upgrade / check on the server: database\sql, database\tables)
+if (Test-Path "database") { Copy-Item "database" -Destination $stage -Recurse -Force }
 
 # Remove caches, backups and anything private
 Get-ChildItem $stage -Recurse -Force -Include "__pycache__", "*.pyc", "*.bak", "config.local.ini" |

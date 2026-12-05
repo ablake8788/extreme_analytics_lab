@@ -29,6 +29,12 @@
    Version 1.1 (2026-11-01): SourceType / SourceRef, file unique per sensor,
    MaxGapMinutes / SkippedReadings / ReadingsInFile, TimeGap_min, ta.TimeGap.
    An older 1.0 database is upgraded in place by section 4b.
+   Version 1.2 (2026-12-05): files that stack several sites / sensors and carry an
+   outside temperature - ta.Sensor.SensorExternalId (the file's SensorID; two
+   sensors with the same channel at one site are two sensors), SensorCategory,
+   SensorLocation, NetworkId, Customer, Address; ta.AnalysisRun.FiltersJson
+   (step 2 choices) and OutsideColumn; OutsideTemperature on every reading and
+   result row. A 1.1 database is upgraded in place by section 4c.
 
    Recreate later:
      original raw file ......... ta.SourceFile.FileContent
@@ -84,10 +90,20 @@ CREATE TABLE ta.Sensor (
     Measurement     NVARCHAR(50)       NOT NULL,              -- 'Temperature'
     UnitName        NVARCHAR(30)       NULL,                  -- 'Fahrenheit'         (units row in the file)
     UnitSymbol      NVARCHAR(10)       NULL,                  -- N'°F'
+    SensorExternalId NVARCHAR(64)      NULL,                  -- the file's SensorID, e.g. '0D67DB89-EC85-...'
+    SensorCategory  NVARCHAR(100)      NULL,                  -- 'AHU1 temperature'
+    SensorLocation  NVARCHAR(300)      NULL,                  -- '1st Floor Lobby One Conference Room ...'
+    NetworkId       NVARCHAR(64)       NULL,                  -- the file's Network Id
+    Customer        NVARCHAR(150)      NULL,                  -- 'La-Z-Boy'
+    Address         NVARCHAR(300)      NULL,
     IsActive        BIT                NOT NULL CONSTRAINT DF_Sensor_Active DEFAULT 1,
-    CreatedAtUtc    DATETIME2(0)       NOT NULL CONSTRAINT DF_Sensor_Created DEFAULT SYSUTCDATETIME(),
-    CONSTRAINT UQ_Sensor_Channel UNIQUE (SiteId, ChannelName)
+    CreatedAtUtc    DATETIME2(0)       NOT NULL CONSTRAINT DF_Sensor_Created DEFAULT SYSUTCDATETIME()
 );
+GO
+-- one sensor per site + channel + SensorID (files without a SensorID: one per site + channel, as before)
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_Sensor_Channel_External')
+   AND COL_LENGTH(N'ta.Sensor', N'SensorExternalId') IS NOT NULL
+    CREATE UNIQUE INDEX UX_Sensor_Channel_External ON ta.Sensor (SiteId, ChannelName, SensorExternalId);
 GO
 
 /* ============================================================================
@@ -133,6 +149,7 @@ CREATE TABLE stg.RawReading (
     EpochText        NVARCHAR(20)       NULL,                 -- 'Timestamp (UTC)' e.g. '1754062167'
     DayNightText     NVARCHAR(10)       NULL,                 -- 'Day/Night'
     ValueText        NVARCHAR(40)       NULL,                 -- 'AHU 1 (channel 0)' e.g. '73.2236'
+    OutsideTempText  NVARCHAR(40)       NULL,                 -- 'Outside Temperature' e.g. '84.2' (blank when not measured)
     StagedAtUtc      DATETIME2(0)       NOT NULL CONSTRAINT DF_stgRaw_Staged DEFAULT SYSUTCDATETIME(),
     CONSTRAINT PK_stgRawReading PRIMARY KEY (SourceFileId, SourceRowNumber)
 );
@@ -152,6 +169,7 @@ CREATE TABLE ta.RawReading (
     Timezone         VARCHAR(64)        NULL,
     DayNight         VARCHAR(10)        NULL,
     Value            DECIMAL(12,4)      NOT NULL,             -- 4 decimals, as in the file
+    OutsideTemperature DECIMAL(12,4)    NULL,                 -- the file's outside temperature at this reading
     CONSTRAINT PK_RawReading PRIMARY KEY CLUSTERED (SourceFileId, SourceRowNumber),
     CONSTRAINT UQ_RawReading_Id UNIQUE NONCLUSTERED (RawReadingId),
     CONSTRAINT CK_RawReading_DayNight CHECK (DayNight IS NULL OR DayNight IN ('Day', 'Night'))
@@ -216,6 +234,8 @@ CREATE TABLE ta.AnalysisRun (
     SkippedReadings     INT            NULL,                  -- removed by Max time gap (see ta.TimeGap)
     ReadingsInFile      INT            NULL,                  -- readings in the period before removal
     ParametersJson      NVARCHAR(MAX)  NULL,                  -- everything the app sent, for exact re-runs
+    FiltersJson         NVARCHAR(MAX)  NULL,                  -- step 2 choices: {"Site": ..., "SensorID": ...}
+    OutsideColumn       NVARCHAR(150)  NULL,                  -- 'Outside Temperature [Fahrenheit]' (when the file has one)
     SummaryJson         NVARCHAR(MAX)  NULL,                  -- the app's result summary
     ResultRowCount      INT            NULL,
     AppBuild            INT            NULL,                  -- build number from the badge
@@ -227,6 +247,7 @@ CREATE TABLE ta.AnalysisRun (
     CONSTRAINT CK_Run_Status CHECK (Status IN ('Created', 'ResultsLoaded', 'Failed')),
     CONSTRAINT CK_Run_Params  CHECK (ParametersJson IS NULL OR ISJSON(ParametersJson) = 1),
     CONSTRAINT CK_Run_Summary CHECK (SummaryJson IS NULL OR ISJSON(SummaryJson) = 1),
+    CONSTRAINT CK_Run_Filters CHECK (FiltersJson IS NULL OR ISJSON(FiltersJson) = 1),
     CONSTRAINT CK_Run_Period  CHECK (DateFrom IS NULL OR DateTo IS NULL OR DateFrom <= DateTo)
 );
 GO
@@ -287,6 +308,7 @@ CREATE TABLE stg.AnalysisResult (
     ZScore               NVARCHAR(40)   NULL,
     TimeGap_min          NVARCHAR(40)   NULL,
     [Day/Night]          NVARCHAR(10)   NULL,
+    OutsideTemperature   NVARCHAR(40)   NULL,
     StagedAtUtc          DATETIME2(0)   NOT NULL CONSTRAINT DF_stgRes_Staged DEFAULT SYSUTCDATETIME(),
     CONSTRAINT PK_stgAnalysisResult PRIMARY KEY (ResultFileId, SourceRowNumber)
 );
@@ -327,6 +349,7 @@ CREATE TABLE ta.AnalysisResult (
     MaterialChangeFlag   BIT            NOT NULL,
     MaterialityScore     FLOAT          NULL,
     TimeGap_min          FLOAT          NULL,                 -- minutes since the previous reading in the file
+    OutsideTemperature   FLOAT          NULL,                 -- outside temperature at this reading (red line, gap)
     CONSTRAINT PK_AnalysisResult PRIMARY KEY CLUSTERED (AnalysisRunId, RowNumber),
     CONSTRAINT CK_Result_DayNight  CHECK (DayNight IS NULL OR DayNight IN ('Day', 'Night')),
     CONSTRAINT CK_Result_Direction CHECK (ExtremeDirection IS NULL OR ExtremeDirection IN ('upper', 'lower', 'none'))
@@ -395,6 +418,39 @@ IF COL_LENGTH(N'ta.AnalysisResult', N'TimeGap_min') IS NULL
 GO
 
 /* ============================================================================
+   4c. UPGRADE a version 1.1 database to 1.2 (safe to re-run)
+       sites / sensors stacked in one file + outside temperature
+   ============================================================================ */
+IF COL_LENGTH(N'ta.Sensor', N'SensorExternalId') IS NULL ALTER TABLE ta.Sensor ADD SensorExternalId NVARCHAR(64) NULL;
+IF COL_LENGTH(N'ta.Sensor', N'SensorCategory')   IS NULL ALTER TABLE ta.Sensor ADD SensorCategory NVARCHAR(100) NULL;
+IF COL_LENGTH(N'ta.Sensor', N'SensorLocation')   IS NULL ALTER TABLE ta.Sensor ADD SensorLocation NVARCHAR(300) NULL;
+IF COL_LENGTH(N'ta.Sensor', N'NetworkId')        IS NULL ALTER TABLE ta.Sensor ADD NetworkId NVARCHAR(64) NULL;
+IF COL_LENGTH(N'ta.Sensor', N'Customer')         IS NULL ALTER TABLE ta.Sensor ADD Customer NVARCHAR(150) NULL;
+IF COL_LENGTH(N'ta.Sensor', N'Address')          IS NULL ALTER TABLE ta.Sensor ADD Address NVARCHAR(300) NULL;
+GO
+-- two sensors with the same channel at one site (told apart by SensorID) are two sensors now
+IF OBJECT_ID(N'ta.UQ_Sensor_Channel', N'UQ') IS NOT NULL
+    ALTER TABLE ta.Sensor DROP CONSTRAINT UQ_Sensor_Channel;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_Sensor_Channel_External')
+    CREATE UNIQUE INDEX UX_Sensor_Channel_External ON ta.Sensor (SiteId, ChannelName, SensorExternalId);
+GO
+IF COL_LENGTH(N'ta.AnalysisRun', N'FiltersJson') IS NULL
+    ALTER TABLE ta.AnalysisRun ADD FiltersJson NVARCHAR(MAX) NULL
+        CONSTRAINT CK_Run_Filters CHECK (FiltersJson IS NULL OR ISJSON(FiltersJson) = 1);
+IF COL_LENGTH(N'ta.AnalysisRun', N'OutsideColumn') IS NULL
+    ALTER TABLE ta.AnalysisRun ADD OutsideColumn NVARCHAR(150) NULL;
+IF COL_LENGTH(N'stg.RawReading', N'OutsideTempText') IS NULL
+    ALTER TABLE stg.RawReading ADD OutsideTempText NVARCHAR(40) NULL;
+IF COL_LENGTH(N'ta.RawReading', N'OutsideTemperature') IS NULL
+    ALTER TABLE ta.RawReading ADD OutsideTemperature DECIMAL(12,4) NULL;
+IF COL_LENGTH(N'stg.AnalysisResult', N'OutsideTemperature') IS NULL
+    ALTER TABLE stg.AnalysisResult ADD OutsideTemperature NVARCHAR(40) NULL;
+IF COL_LENGTH(N'ta.AnalysisResult', N'OutsideTemperature') IS NULL
+    ALTER TABLE ta.AnalysisResult ADD OutsideTemperature FLOAT NULL;
+GO
+
+/* ============================================================================
    5. REPORTS
    ============================================================================ */
 IF OBJECT_ID(N'ta.Report', N'U') IS NULL
@@ -460,13 +516,14 @@ BEGIN
             NULLIF(LTRIM(RTRIM(s.TimezoneText)), N'')                 AS Timezone,
             TRY_CONVERT(bigint, s.EpochText)                          AS EpochSeconds,
             NULLIF(LTRIM(RTRIM(s.DayNightText)), N'')                 AS DayNight,
-            TRY_CONVERT(decimal(12,4), s.ValueText)                   AS Value
+            TRY_CONVERT(decimal(12,4), s.ValueText)                   AS Value,
+            TRY_CONVERT(decimal(12,4), NULLIF(s.OutsideTempText, N'')) AS OutsideTemperature
         FROM stg.RawReading AS s
         WHERE s.SourceFileId = @SourceFileId
     )
     INSERT INTO ta.RawReading
         (SourceFileId, SensorId, SourceRowNumber, EpochSeconds, TimestampUtc,
-         LocalDate, LocalTime, LocalTimestamp, Timezone, DayNight, Value)
+         LocalDate, LocalTime, LocalTimestamp, Timezone, DayNight, Value, OutsideTemperature)
     SELECT
         @SourceFileId, @SensorId, t.SourceRowNumber, t.EpochSeconds,
         -- epoch seconds -> UTC (split into days + seconds: safe after 2038)
@@ -476,7 +533,7 @@ BEGIN
         END,
         t.LocalDate, t.LocalTime,
         DATEADD(SECOND, DATEDIFF(SECOND, CAST('00:00:00' AS time(0)), t.LocalTime), CAST(t.LocalDate AS datetime2(0))),
-        t.Timezone, t.DayNight, t.Value
+        t.Timezone, t.DayNight, t.Value, t.OutsideTemperature
     FROM typed AS t
     WHERE t.LocalDate IS NOT NULL AND t.LocalTime IS NOT NULL AND t.Value IS NOT NULL;
 
@@ -527,7 +584,7 @@ BEGIN
          ExtremeFlag, ExtremeDirection, [State], PersistenceCount,
          EventStartTime, EventEndTime, MeanZ_event, ConfirmedShiftFlag, MaterialExtremeFlag,
          ROC, ROC_MeanBaseline, ROC_StdDev, ROC_ZScore,
-         AbnormalChangeFlag, FrequencyCount, MaterialChangeFlag, MaterialityScore, TimeGap_min)
+         AbnormalChangeFlag, FrequencyCount, MaterialChangeFlag, MaterialityScore, TimeGap_min, OutsideTemperature)
     SELECT
         @RunId,
         s.SourceRowNumber,
@@ -561,7 +618,8 @@ BEGIN
         TRY_CONVERT(int, TRY_CONVERT(float, s.FrequencyCount)),
         CASE WHEN s.MaterialChangeFlag  IN (N'True', N'true', N'1') THEN 1 ELSE 0 END,
         TRY_CONVERT(float, s.MaterialityScore),
-        TRY_CONVERT(float, s.TimeGap_min)
+        TRY_CONVERT(float, s.TimeGap_min),
+        TRY_CONVERT(float, NULLIF(s.OutsideTemperature, N''))
     FROM stg.AnalysisResult AS s
     WHERE s.ResultFileId = @ResultFileId
       AND TRY_CONVERT(datetime2(0), LEFT(s.[Timestamp], 19), 120) IS NOT NULL
@@ -605,6 +663,7 @@ SELECT
     r.EpochSeconds                             AS [Timestamp (UTC)],   -- seconds
     r.DayNight                                 AS [Day/Night],
     r.Value                                    AS [Value],             -- header: Sensor.ChannelName, units row: Sensor.UnitName
+    r.OutsideTemperature                       AS [Outside Temperature],
     s.ChannelName                              AS ValueColumnName,
     s.UnitName                                 AS ValueUnits
 FROM ta.RawReading AS r
@@ -645,7 +704,8 @@ SELECT
     a.ROC, a.ROC_MeanBaseline, a.ROC_StdDev, a.ROC_ZScore, a.RollingStdDev,
     a.[State], a.UpperLimit, a.ZScore,
     a.TimeGap_min,
-    a.DayNight                                                     AS [Day/Night]
+    a.DayNight                                                     AS [Day/Night],
+    a.OutsideTemperature
 FROM ta.AnalysisResult AS a;
 GO
 
@@ -658,6 +718,9 @@ SELECT
     ar.RunBy,
     si.SiteName,
     se.ChannelName,
+    se.SensorExternalId            AS SensorID,
+    se.SensorCategory, se.SensorLocation, se.NetworkId, se.Customer, se.Address,
+    ar.OutsideColumn,
     sf.SourceType,
     sf.FileName                    AS SourceFileName,
     sf.ReadingCount                AS SourceReadings,
@@ -730,5 +793,6 @@ GROUP BY s.name, o.type_desc ORDER BY 1, 2;
 
 SELECT COL_LENGTH('ta.SourceFile','SourceType')     AS SourceType,
        COL_LENGTH('ta.AnalysisRun','MaxGapMinutes') AS MaxGapMinutes,
+       COL_LENGTH('ta.AnalysisResult','OutsideTemperature') AS OutsideTemperature_v1_2,
        OBJECT_ID('ta.TimeGap')                       AS TimeGapTable;
 SELECT * FROM ta.Site;

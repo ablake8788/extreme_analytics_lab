@@ -550,6 +550,10 @@ def generate_markdown_report(table: pd.DataFrame, summary: dict, ext_params, chg
         if k == "max_gap_note":          # shown with Max time gap in the Configuration table
             continue
         label = k.replace("_", " ").title()
+        if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):   # series / groups: one line each
+            v = "<br>".join(" · ".join(str(x) for x in (g.get("group"), g.get("sensor_id") and f"SensorID {g['sensor_id']}") if x)
+                            + f" ({int(g.get('row_count') or 0):,} readings, {int(g.get('extreme_periods') or 0):,} extreme)"
+                            for g in v)
         lines.append(f"| {label} | {v} |")
     lines.append("")
     lines.append("---")

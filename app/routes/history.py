@@ -211,7 +211,11 @@ def run_report(run_id: int):
                 "ExtremeFlag", "ExtremeDirection", "State", "PersistenceCount", "ROC", "ROC_ZScore",
                 "AbnormalChangeFlag", "MaterialChangeFlag", "MaterialityScore", "Day/Night"]
         t = rep["table"]
-        rows = _fast_records(t[[c for c in keep if c in t.columns]])
+        t_rows = t[[c for c in keep if c in t.columns]].copy()
+        ref = t.attrs.get("reference") or {}
+        if ref.get("label") and len(ref.get("values") or []) == len(t_rows):   # outside temperature: red line
+            t_rows[ref["label"]] = ref["values"]
+        rows = _fast_records(t_rows)
     return jsonify({
         "rows": rows,
         "run": run, "summary": rep["summary"], "first": rep["first"], "last": rep["last"],

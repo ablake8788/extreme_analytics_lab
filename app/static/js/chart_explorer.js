@@ -992,6 +992,7 @@
       o = o || {};
       const c = makeExplorer({ host, valueLabel: o.valueLabel || '', sourceName: o.sourceName || '', summary3d: o.summary3d });
       c.setSeries(o.series || null);
+      if (o.ref) c.setRef(o.ref);              // the outside temperature column: red line + gap, as on the Analysis tab
       c.load(normalize(rows), o.title || '', o.note || '', o.color || '');
       return c;
     },
