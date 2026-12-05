@@ -63,13 +63,32 @@ MAX_CATEGORY_VALUES = 12
 # GROUP columns pick the series to analyse (one site + one sensor category at a time);
 # ID columns (one value per reading) are only shown. Names compared without case,
 # spaces, "_" or "-".
-GROUP_NAMES = ("site", "sitename", "sensorcategory", "sensorname")
+# PRIMARY_NAMES name a series ("La-Z-Boy Pickerington - AHU1 temperature"); the other group
+# columns (Customer, Address, Sensor location ...) only narrow the choice at step 2.
+PRIMARY_NAMES = ("site", "sitename", "sensorcategory", "sensorname")
+GROUP_NAMES = PRIMARY_NAMES + ("customer", "customername", "address", "sensorlocation", "location")
 ID_NAMES = ("sensorid", "readingid", "deviceid", "pointid", "recordid")
 MAX_GROUP_VALUES = 500
-# ID columns that name a SENSOR (the same ID on many readings) also get a step 2 dropdown
-# (one SensorID, or All). A per-reading ID (almost every value different) stays shown only.
-PICK_ID_NAMES = ("sensorid",)
+# ID columns that name a SENSOR or a network (the same ID on many readings) also get a step 2
+# dropdown (one ID, or All). A per-reading ID (almost every value different) stays shown only.
+PICK_ID_NAMES = ("sensorid", "networkid")
 MAX_ID_CHOICES = 50
+
+
+# An outside / outdoor temperature column: drawn in bright red on the charts of the other
+# measurements (one value column is analysed; this one is shown beside it for reference).
+REFERENCE_COLOR = "#ff1a1a"
+
+
+def is_reference_name(name) -> bool:
+    n = _norm(name)
+    return (n.startswith(("outside", "outdoor")) and "temp" in n) or n.startswith(("oat", "outsideairtemp", "outdoorairtemp"))
+
+
+def reference_column(df: pd.DataFrame, value_col) -> str | None:
+    """The outside temperature column of the file (numeric, not the analysed column), or None."""
+    return next((c for c in df.columns if c != value_col and is_reference_name(c)
+                 and pd.api.types.is_numeric_dtype(df[c]) and df[c].notna().any()), None)
 
 
 def _norm(name) -> str:
@@ -157,18 +176,22 @@ def _all_columns(df: pd.DataFrame, filters) -> list:
 
 def _key_columns(rows: pd.DataFrame, all_cols: list) -> list:
     """The columns that name each separately analysed series when something is set to All.
-    SensorID only counts when it splits the readings further (two sensors at one site); then the
-    Site goes in front of it so the series reads "Site - SensorID"."""
-    ids = [c for c in all_cols if _norm(c) in ID_NAMES]
-    base = [c for c in all_cols if c not in ids]
-    if not ids:
-        return base
+    Site / SensorCategory name it; another column set to All (SensorID, Sensor location,
+    Address, Customer ...) only counts when it splits the readings further, e.g. two sensors
+    at one site - then the Site goes in front of it: "Site - SensorID"."""
+    key = [c for c in all_cols if _norm(c) in PRIMARY_NAMES]
+    extra = [c for c in all_cols if c not in key]
+
     def n(cols):
         return len(rows[cols].astype(str).drop_duplicates()) if cols else 1
-    if n(base + ids) <= n(base):
-        return base                                    # one SensorID per site: "Site" stays the name
-    site = [c for c in rows.columns if _norm(c) in ("site", "sitename") and c not in base]
-    return site + base + ids
+    added = []
+    for c in extra:
+        if n(key + added + [c]) > n(key + added):
+            added.append(c)
+    if not added:
+        return key
+    site = [c for c in rows.columns if _norm(c) in ("site", "sitename") and c not in key]
+    return site + key + added
 
 
 def last_categories():
@@ -450,9 +473,13 @@ def extract_series(df: pd.DataFrame, timestamp_col: str | None, value_col: str,
 
     info = info_columns(df)
     cats = [c for c in category_columns(df) if c not in info]
-    cats += [c for c in all_cols if _norm(c) not in ID_NAMES       # Site filter in the listing (not SensorID)
+    cats += [c for c in all_cols if _norm(c) in PRIMARY_NAMES      # Site filter in the listing (not SensorID ...)
              and df[c].dropna().astype(str).str.strip().nunique() <= MAX_CATEGORY_VALUES]
     extras = {c: _text_list(df.loc[combined.index, c]) for c in info + cats}
+    ref = reference_column(df, value_col)
+    if ref is not None:   # outside temperature: numbers, shown in the listing and drawn on the charts
+        vals = pd.to_numeric(df.loc[combined.index, ref], errors="coerce")
+        extras[ref] = [None if pd.isna(v) else round(float(v), 4) for v in vals]
     _LAST_EXTRAS.set(extras or None)
     _LAST_CATS.set(cats)
     _LAST_META.set(_series_meta(df, combined.index, value_col))
@@ -750,8 +777,19 @@ def _time_to_timedelta(v):
             return pd.NaT
 
 
+def _excel_serial(v) -> bool:
+    """A date that Excel stored as a plain number (46181 = 2026-06-08): what a Date cell shows
+    when someone has edited the sheet and its date format was lost on some rows."""
+    return isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool) and 20000 <= v <= 80000
+
+
 def _combine_date_time(dates: pd.Series, times: pd.Series) -> pd.Series:
-    d = pd.to_datetime(dates, errors="coerce")
+    serial = dates.map(_excel_serial).astype(bool) if dates.dtype == object or pd.api.types.is_numeric_dtype(dates) else None
+    if serial is not None and serial.any():
+        d = pd.to_datetime(dates.where(~serial), errors="coerce")
+        d[serial] = pd.to_datetime(pd.to_numeric(dates[serial]), unit="D", origin="1899-12-30")
+    else:
+        d = pd.to_datetime(dates, errors="coerce")
     if d.isna().mean() > 0.5:  # text dates like 08/01/2025
         d = pd.to_datetime(dates.astype(str), format="%m/%d/%Y", errors="coerce")
     vals = times.tolist()

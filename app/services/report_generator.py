@@ -91,6 +91,25 @@ def frame_series(df: pd.DataFrame) -> list:
     return out
 
 
+from app.services.data_loader import REFERENCE_COLOR  # noqa: E402
+
+
+def reference_series(table: pd.DataFrame, value_label: str = ""):
+    """(label, values, same_units) of the outside temperature drawn in bright red on the chart, or None.
+    Short gaps (a few missing readings) are bridged so the line reads as a line."""
+    ref = (getattr(table, "attrs", None) or {}).get("reference")
+    if not ref or len(ref.get("values") or []) != len(table):
+        return None
+    vals = pd.to_numeric(pd.Series(ref["values"], dtype="object"), errors="coerce").astype(float)
+    if vals.notna().sum() < 2:
+        return None
+    vals = vals.interpolate(limit=8, limit_area="inside")
+    unit = lambda s: (str(s).rsplit("[", 1)[1].rstrip("]").strip().lower() if "[" in str(s) else "")  # noqa: E731
+    same = not unit(ref["label"]) or not unit(value_label) or unit(ref["label"]) == unit(value_label)
+    label = str(ref["label"]).strip()
+    return label, vals.to_numpy(float), same
+
+
 def render_chart_png(table: pd.DataFrame, value_label: str, ext_params) -> bytes:
     """Renders the value series with upper/lower bands and state-colored
     points, matching the style used in the manual analysis report. Returns
@@ -121,6 +140,16 @@ def render_chart_png(table: pd.DataFrame, value_label: str, ext_params) -> bytes
             ax.fill_between(bx, bt["LowerLimit"], bt["UpperLimit"], color=color if len(blocks) > 1 else "#c0392b",
                             alpha=0.06 if len(blocks) > 1 else 0.04)
 
+    ref = reference_series(table, value_label)
+    ref_ax = None
+    if ref:                                                  # outside temperature, bright red
+        rlabel, rvals, same = ref
+        ref_ax = ax if same else ax.twinx()
+        ref_ax.plot(xs, rvals, color=REFERENCE_COLOR, linewidth=1.7, label=rlabel, zorder=5)
+        if not same:
+            ref_ax.set_ylabel(rlabel, fontsize=10, color=REFERENCE_COLOR)
+            ref_ax.tick_params(axis="y", colors=REFERENCE_COLOR)
+
     plotted = set()
     for state, color in STATE_COLORS.items():
         sub = t[t["State"] == state]
@@ -145,8 +174,12 @@ def render_chart_png(table: pd.DataFrame, value_label: str, ext_params) -> bytes
     ax.grid(True, color="#e5eaf0", linewidth=0.7)
     for spine in ("top", "right"):
         ax.spines[spine].set_visible(False)
-    if plotted or "UpperLimit" in t.columns:
-        ax.legend(loc="upper left", fontsize=8.5, framealpha=0.9, ncol=2)
+    if plotted or "UpperLimit" in t.columns or ref:
+        h, lab = ax.get_legend_handles_labels()
+        if ref_ax is not None and ref_ax is not ax:
+            h2, l2 = ref_ax.get_legend_handles_labels()
+            h, lab = h + h2, lab + l2
+        ax.legend(h, lab, loc="upper left", fontsize=8.5, framealpha=0.9, ncol=2)
 
     plt.tight_layout()
     buf = io.BytesIO()

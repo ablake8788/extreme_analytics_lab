@@ -1,0 +1,2 @@
+# keep Linux scripts with LF line endings (bash fails on CRLF)
+*.sh text eol=lf

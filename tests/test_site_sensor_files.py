@@ -448,3 +448,89 @@ def test_per_reading_ids_stay_shown_only(tmp_path):
     p.write_text("Site,SensorID,Timestamp,Value\n" + "".join(f"A,ID-{i:04d},2025-01-01 {i % 24:02d}:00,{i}\n" for i in range(40)))
     df = dl.read_table(str(p))
     assert dl.group_columns(df) == ["Site"] and dl.info_columns(df) == ["Site", "SensorID"]
+
+
+def test_customer_address_network_and_location_get_dropdowns(tmp_path):
+    """The modified export: Customer | Site | Address | Network Id | SensorCategory | Sensor location | SensorID."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Customer", "Site", "Address", "Network Id", "SensorCategory", "Sensor location", "SensorID",
+               "Date", "Time", "Timezone", "Timestamp (UTC)", "Day/Night", VALUE, "Outside Temperature "])
+    ws.append([None] * 7 + ["MM/DD/YYYY", "hh:mm:ss", None, "seconds", None, "Fahrenheit", "Fahrenheit"])
+    t0 = datetime(2026, 5, 25, 6, 0)
+    for site, room, sid, n, base in [("La-Z-Boy Jensen Beach", "1st Floor Lobby", JENSEN, 60, 73),
+                                     ("La-Z-Boy Pickerington", "2nd Floor office", PICK, 50, 68)]:
+        for i in range(n):
+            tt = t0 + timedelta(minutes=15 * i)
+            ws.append(["La-Z-Boy", site, room, sid, "AHU1 temperature", room, sid, datetime(tt.year, tt.month, tt.day), tt.time(),
+                       "America/New_York", int((tt + timedelta(hours=4)).timestamp()), "Day", base + (i % 5) * .5,
+                       80.0 if i < 5 and site.endswith("Beach") else None])
+    p = tmp_path / "modified.xlsx"
+    wb.save(p)
+    df = dl.read_table(str(p))
+    assert dl.group_columns(df) == ["Customer", "Site", "Address", "Network Id", "SensorCategory", "Sensor location", "SensorID"]
+    assert [v["value"] for v in dl.group_values(df)[2]["values"]] == ["1st Floor Lobby", "2nd Floor office"]   # from the file
+    col = _value_col(df)
+    _, vals = dl.extract_series(df, None, col, filters={"Sensor location": "2nd Floor office"})
+    assert len(vals) == 50 and min(vals) >= 68
+    every = {g: dl.ALL for g in ("Site", "Address", "Network Id", "Sensor location", "SensorID")}
+    _, vals = dl.extract_series(df, None, col, filters=dict(every, Customer="La-Z-Boy"))
+    assert len(vals) == 110
+    assert list(dict.fromkeys(dl.last_series_groups())) == ["La-Z-Boy Jensen Beach", "La-Z-Boy Pickerington"]   # named by site only
+    assert dl.last_categories() == ["Site"]                     # Address, Network Id, location: no filter buttons
+    out = next(c for c in df.columns if str(c).startswith("Outside Temperature"))
+    assert out not in dl.group_columns(df)                       # a measurement: a Value column, not a dropdown
+
+
+def test_dates_stored_as_excel_numbers_are_read_as_dates():
+    """Rows whose Date / Time lost their format in Excel (46181 and 0.70934) keep their real time."""
+    from app.services.data_loader import _combine_date_time
+    import datetime as _d
+    import pandas as pd
+    dates = pd.Series([datetime(2026, 6, 8), 46181, 46182], dtype=object)
+    times = pd.Series([_d.time(16, 46, 0), 0.7093402777777778, 0.5], dtype=object)
+    out = list(_combine_date_time(dates, times))
+    assert [t.strftime("%Y-%m-%d %H:%M:%S") for t in out] == ["2026-06-08 16:46:00", "2026-06-08 17:01:27", "2026-06-09 12:00:00"]
+
+
+def test_outside_temperature_goes_with_the_readings_and_onto_the_charts(tmp_path):
+    from app import create_app
+    from app.services import report_generator as rg, charts3d
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Site", "SensorID", "Date", "Time", "Timezone", "Timestamp (UTC)", VALUE, "Outside Temperature "])
+    ws.append([None, None, "MM/DD/YYYY", "hh:mm:ss", None, "seconds", "Fahrenheit", "Fahrenheit"])
+    t0 = datetime(2026, 5, 25, 6, 0)
+    for i in range(120):
+        tt = t0 + timedelta(minutes=15 * i)
+        ws.append(["La-Z-Boy Jensen Beach", JENSEN, datetime(tt.year, tt.month, tt.day), tt.time(), "America/New_York",
+                   int((tt + timedelta(hours=4)).timestamp()), 73 + (i % 7) * .4, (80 + (i % 9)) if i % 10 else None])
+    p = tmp_path / "outside.xlsx"
+    wb.save(p)
+    df = dl.read_table(str(p))
+    col = _value_col(df)
+    ref = dl.reference_column(df, col)
+    assert ref and ref.startswith("Outside Temperature") and ref not in dl.group_columns(df)
+    assert dl.reference_column(df, ref) is None                      # analysing it: nothing to draw beside it
+    app = create_app()
+    app.config["TESTING"] = True
+    c = app.test_client()
+    with open(p, "rb") as fh:
+        up = c.post("/api/upload", data={"file": (fh, "outside.xlsx")}, content_type="multipart/form-data").get_json()
+    d = c.post("/api/analyze", json={"token": up["token"], "sheet": (up.get("sheets") or [""])[0], "value_column": col}).get_json()
+    assert d["reference_column"] == ref
+    vals = [r[ref] for r in d["rows"]]
+    assert sum(v is None for v in vals) == 12 and all(isinstance(v, float) for v in vals if v is not None)
+    # report charts: the table carries the outside temperature
+    with app.test_request_context():
+        from app.routes import api
+        from app.services import extreme_change_engine as E
+        ts, vs = dl.extract_series(df, None, col)
+        res = api.run_analysis(ts, vs, E.ExtremeParams(), E.ChangeParams(), E.MaterialityWeights())
+        assert res.table.attrs["reference"]["label"] == ref
+        label, line, same = rg.reference_series(res.table, col)
+        assert same and len(line) == len(res.table) and not any(map(lambda x: x != x, line[1:-1]))   # gaps bridged
+        assert rg.render_chart_png(res.table, col, E.ExtremeParams())[:4] == b"\x89PNG"
+    rows = [{"Timestamp": r["Timestamp"], "Value": r["Value"], "State": r.get("State"), "Outside": r[ref]} for r in d["rows"]]
+    r = c.post("/api/chart3d", json={"rows": rows, "title": "t", "outside_label": ref})
+    assert r.status_code == 200 and r.data[:4] == b"\x89PNG"

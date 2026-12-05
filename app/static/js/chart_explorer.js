@@ -20,6 +20,7 @@
     grid: '#e8edf3',
     axis: '#5b6b7c',
     cross: 'rgba(22, 35, 46, 0.35)',
+    outside: '#ff1a1a',   // outside temperature from the file (data_loader.REFERENCE_COLOR)
   };
   const STATE_COLORS = {
     'Extreme triggered': '#f59e0b',
@@ -46,7 +47,8 @@
       pageSize: 2000,
       px: 0, // 0 = fit to window
       height: 380,
-      show: { value: true, ma: true, limits: true, extremes: true },
+      show: { value: true, ma: true, limits: true, extremes: true, outside: true },
+      ref: '',      // the file's outside temperature column, drawn in bright red when the results have it
       layout: null, // last drawn geometry
       title: '',    // site / sensor of this chart when the results hold several ("All sites")
     color: '',    // its line colour (one bright colour per site / sensor, as in the report charts)
@@ -162,6 +164,7 @@
             <label class="cx-chk"><input type="checkbox" data-show="ma" checked><span class="cx-sw" style="background:${COLORS.ma}"></span>Moving avg</label>
             <label class="cx-chk"><input type="checkbox" data-show="limits" checked><span class="cx-sw" style="background:${COLORS.limit}"></span>Limits</label>
             <label class="cx-chk"><input type="checkbox" data-show="extremes" checked><span class="cx-dot" style="background:#ef4444"></span>Extremes</label>
+            <label class="cx-chk" data-cx="outside" hidden><input type="checkbox" data-show="outside" checked><span class="cx-sw" style="background:${COLORS.outside}"></span>Outside temp</label>
           </div>
           <div class="cx-group">
             <button data-cx="prevx" title="Previous extreme reading">&#x25C0; Extreme</button>
@@ -424,6 +427,7 @@
       if (num(r.MovingAverage) !== null) rows.push(`Moving avg: ${fmtNum(num(r.MovingAverage))}`);
       if (num(r.UpperLimit) !== null) rows.push(`Limits: ${fmtNum(num(r.LowerLimit))} to ${fmtNum(num(r.UpperLimit))}`);
       if (num(r.ZScore) !== null) rows.push(`Z-score: ${fmtNum(num(r.ZScore))}`);
+      if (S.ref && num(r[S.ref]) !== null) rows.push(`<span style="color:${COLORS.outside}">&#x25A0;</span> Outside temp: <b>${fmtNum(num(r[S.ref]))}</b>`);
       if (r.State) rows.push(`State: <b style="color:${STATE_COLORS[r.State] || '#9fd0ff'}">${r.State}</b>`);
       rows.push(`<span style="opacity:.7">Row ${(pageStart() + i + 1).toLocaleString()} of ${S.rows.length.toLocaleString()}</span>`);
       tip.innerHTML = rows.join('<br>');
@@ -502,6 +506,7 @@
           if (S.show.ma) take(num(r[k.ma]));
           if (S.show.limits) { take(num(r[k.up])); take(num(r[k.lo])); }
         }
+        if (S.ref && S.show.outside && !S.series) take(num(r[S.ref]));
       }
       if (!Number.isFinite(lo)) { lo = 0; hi = 1; }
       if (lo === hi) { lo -= 1; hi += 1; }
@@ -569,6 +574,7 @@
       }
       if (S.show.ma) line(g, data, 'MovingAverage', COLORS.ma, 1.4, [], x, y);
       if (S.show.value) line(g, data, 'Value', S.color || COLORS.value, px < 1 ? 1 : 1.6, [], x, y);
+      if (S.ref && S.show.outside) refLine(g, data, x, y, px);
 
       // extreme markers
       if (S.show.extremes) {
@@ -620,6 +626,20 @@
           g.strokeStyle = k.color; g.lineWidth = 1; g.stroke();
         }));
       }
+    }
+
+    // outside temperature: bright red, bridging a few missing readings so it reads as a line
+    function refLine(g, data, x, y, px) {
+      g.strokeStyle = COLORS.outside; g.lineWidth = px < 1 ? 1.3 : 1.9; g.setLineDash([]); g.lineJoin = 'round';
+      g.beginPath();
+      let last = -1;
+      data.forEach((r, i) => {
+        const v = num(r[S.ref]);
+        if (v === null) return;
+        if (last >= 0 && i - last <= 8) g.lineTo(x(i), y(v)); else g.moveTo(x(i), y(v));
+        last = i;
+      });
+      g.stroke();
     }
 
     function line(g, data, key, color, w, dash, x, y) {
@@ -719,6 +739,7 @@
       else if (S.show.value) items.push(['line', S.color || COLORS.value, S.title || 'Value']);
       if (S.show.ma) items.push(['line', COLORS.ma, 'Moving avg']);
       if (S.show.limits) items.push(['dash', COLORS.limit, 'Limits']);
+      if (S.ref && S.show.outside && !S.series) items.push(['line', COLORS.outside, S.ref]);
       if (S.show.extremes) Object.entries(STATE_COLORS).filter(([k]) => k !== 'Persistence ends')
         .forEach(([k, c]) => items.push(['dot', c, k]));
       let lx = margin;
@@ -774,6 +795,7 @@
       const rows = thinFor3D(L.data.slice(i0, i1 + 1).map((r) => ({
         Timestamp: r.Timestamp, Value: num(r.Value), MovingAverage: num(r.MovingAverage),
         UpperLimit: num(r.UpperLimit), LowerLimit: num(r.LowerLimit), State: r.State || '',
+        Outside: S.ref && S.show.outside ? num(r[S.ref]) : null,
       })));
       const rowsTxt = `rows ${(pageStart() + i0 + 1).toLocaleString()}-${(pageStart() + i1 + 1).toLocaleString()} of ${S.rows.length.toLocaleString()}`;
       const badge = document.title.match(/\(Build \d+\)/);
@@ -783,6 +805,7 @@
         subtitle: `${fmtTime(first.Timestamp, true)} to ${fmtTime(last.Timestamp, true)}   |   page ${S.page + 1} of ${pageCount()}   |   ${rowsTxt}`,
         value_label: seriesName(),
         show: Object.assign({}, S.show),
+        outside_label: S.ref && S.show.outside ? S.ref : '',
         footer: `Saved ${new Date().toLocaleString()}${badge ? '  ' + badge[0] : ''}`,
       };
       const name = window.TAL_fileName   // <source>_extreme_chart_p<N>_full|view_3d_<dates>.png
@@ -855,6 +878,12 @@
 
     return {
       load, hide, rootEl: () => root, rows: () => S.rows, setSeries: (list) => { S.series = list && list.length ? list : null; },
+      setRef(col) {
+        S.ref = col || '';
+        if (!root) buildUI();
+        const lab = root.querySelector('[data-cx=outside]');
+        if (lab) lab.hidden = !S.ref || !!S.series;
+      },
       pageRows: () => pageRows(),
       pageInfo: () => ({ page: S.page + 1, pages: pageCount() }),
       goTo(i) {
@@ -920,8 +949,10 @@
     const list = parts(d, normalize(rows));
     active = [];
     let at = 0;
+    const ref = (d && d.reference_column) || '';
     list.forEach((p, k) => {
       const c = chartNo(k);
+      c.setRef(ref);
       c.load(p.rows, p.title, p.note, p.color);
       active.push({ chart: c, from: at, to: at + p.rows.length });
       at += p.rows.length;

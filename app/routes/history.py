@@ -58,7 +58,8 @@ def save_analysis():
             for combo in combos:
                 one = dict(data, filters=dict(combo))
                 hist, status = _save_one(one)
-                label = " - ".join(str(v) for v in combo.values())
+                label = " - ".join(str(v) for k, v in combo.items() if dl._norm(k) in dl.PRIMARY_NAMES + dl.PICK_ID_NAMES[:1]) \
+                    or " - ".join(str(v) for v in combo.values())
                 if hist.get("run_id"):
                     runs.append({"run_id": hist["run_id"], "status": hist.get("status"), "label": label})
                 else:

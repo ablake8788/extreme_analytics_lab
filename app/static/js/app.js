@@ -210,7 +210,7 @@ function renderResults(data, isView) {
     ? `Showing the first ${shown.length.toLocaleString()} of ${rows.length.toLocaleString()} rows.` : '';
 
   if (rows.length <= MAX_LINE_CHART_ROWS) {
-    drawChart(rows, data.summary && data.summary.series);   // one colour per site / SensorID
+    drawChart(rows, data.summary && data.summary.series, data.reference_column);   // one colour per site / SensorID
   } else if (chartInstance) {
     chartInstance.destroy();
     chartInstance = null;
@@ -374,7 +374,10 @@ function fmt(v) {
 // the same bright colours as the report charts and the chart explorer
 const SERIES_COLORS = ['#1f6feb', '#0ca678', '#f08c00', '#d6336c', '#7048e8', '#0b7285'];
 
-function drawChart(rows, series) {
+// outside temperature (a column of the file shown beside the analysed one): bright red
+const REFERENCE_COLOR = '#ff1a1a';
+
+function drawChart(rows, series, refCol) {
   const ctx = $('chart').getContext('2d');
   if (chartInstance) chartInstance.destroy();
   const labels = rows.map(r => r.Timestamp);
@@ -396,6 +399,8 @@ function drawChart(rows, series) {
         ...valueSets(values, pointColors, series, rows.length),
         { label: 'Upper limit', data: upper, borderColor: '#c0392b55', borderDash: [5, 4], pointRadius: 0, borderWidth: 1.3 },
         { label: 'Lower limit', data: lower, borderColor: '#c0392b55', borderDash: [5, 4], pointRadius: 0, borderWidth: 1.3 },
+        ...(refCol ? [{ label: refCol, data: rows.map((r) => (r[refCol] === null || r[refCol] === undefined || r[refCol] === '' ? null : Number(r[refCol]))),
+          borderColor: REFERENCE_COLOR, backgroundColor: 'transparent', pointRadius: 0, borderWidth: 2, tension: 0.15, spanGaps: 8 }] : []),
       ],
     },
     options: {

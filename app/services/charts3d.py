@@ -280,6 +280,12 @@ def analysis_chart(table: pd.DataFrame, value_label: str, ext_params) -> bytes:
     lo_all = [np.nanmin(v)]; hi_all = [np.nanmax(v)]
     if has_band:
         lo_all.append(np.nanmin(t["LowerLimit"])); hi_all.append(np.nanmax(t["UpperLimit"]))
+    from app.services.report_generator import reference_series
+    ref = reference_series(table, value_label)
+    if ref and not ref[2]:
+        ref = None                       # other units than the value: shown on the flat chart only
+    if ref:
+        lo_all.append(np.nanmin(ref[1])); hi_all.append(np.nanmax(ref[1]))
     floor = _zlim(ax, min(lo_all), max(hi_all))
     span = x.max() - x.min() if n > 1 else 1
     from app.services.report_generator import series_blocks
@@ -294,6 +300,10 @@ def analysis_chart(table: pd.DataFrame, value_label: str, ext_params) -> bytes:
         handles.append(Line2D([], [], color=color, lw=2.5, label=label))
     if has_band:
         handles.append(Patch(color=BAND, label="Normal range (upper/lower limit)"))
+    if ref:                              # outside temperature: a bright red line along the back wall
+        from app.services.data_loader import REFERENCE_COLOR
+        ax.plot(x, np.full(n, 1.02), ref[1], color=REFERENCE_COLOR, lw=1.6, zorder=6)
+        handles.append(Line2D([], [], color=REFERENCE_COLOR, lw=2.5, label=ref[0]))
     size = 26 if n <= 300 else 14 if n <= 2000 else 8
     lane_of = np.zeros(n)
     for (a, b, _, _), y0 in zip(blocks, lanes):
@@ -611,7 +621,7 @@ EXPLORER_STATES = {                      # same colours as chart_explorer.js
 
 
 def explorer_chart(rows: pd.DataFrame, title: str, subtitle: str = "", value_label: str = "Value",
-                   show: dict | None = None, footer: str = "") -> bytes:
+                   show: dict | None = None, footer: str = "", outside_label: str = "") -> bytes:
     """3D picture of what the chart explorer shows (one view or one page):
     value ribbon, moving average, limits band and state-coloured extremes,
     honouring the explorer's Value / Moving avg / Limits / Extremes switches."""
@@ -635,6 +645,12 @@ def explorer_chart(rows: pd.DataFrame, title: str, subtitle: str = "", value_lab
         lo.append(np.nanmin(t["LowerLimit"])); hi.append(np.nanmax(t["UpperLimit"]))
     if ma:
         lo.append(np.nanmin(t["MovingAverage"])); hi.append(np.nanmax(t["MovingAverage"]))
+    out = None
+    if outside_label and "Outside" in t.columns:     # outside temperature from the file: bright red
+        o = pd.to_numeric(t["Outside"], errors="coerce").interpolate(limit=8, limit_area="inside")
+        if o.notna().sum() >= 2:
+            out = o.to_numpy(float)
+            lo.append(np.nanmin(out)); hi.append(np.nanmax(out))
 
     fig = plt.figure(figsize=(13, 6.6), dpi=150)
     ax = _ax3d(fig, (0.0, 0.03, 1.0, 0.82), aspect=(3.5, 0.9, 1.15), zoom=1.5)
@@ -652,6 +668,10 @@ def explorer_chart(rows: pd.DataFrame, title: str, subtitle: str = "", value_lab
         handles.append(Line2D([], [], color="#16a34a", lw=2, label="Moving avg"))
     if band:
         handles.append(Patch(color="#dbe5f7", label="Limits (normal range)"))
+    if out is not None:
+        from app.services.data_loader import REFERENCE_COLOR
+        ax.plot(x, np.full(n, 1.02), out, color=REFERENCE_COLOR, lw=1.6, zorder=6)
+        handles.append(Line2D([], [], color=REFERENCE_COLOR, lw=2, label=outside_label))
     if show["extremes"] and "State" in t.columns:
         size = 30 if n <= 300 else 16 if n <= 2000 else 9
         for state, color in EXPLORER_STATES.items():

@@ -31,14 +31,27 @@ def run_analysis(timestamps, values, ext_params, chg_params, weights, gap_times=
         _attach_series(res, len(values), groups)
     except Exception:   # never break an analysis for the chart labels
         pass
+    try:
+        _attach_reference(res, len(values))
+    except Exception:   # never break an analysis for the outside temperature line
+        pass
     return res
+
+
+def _attach_reference(res, n):
+    """Outside temperature of each reading (when the file has it) for the report charts."""
+    from app.services import data_loader as _dl
+    ex = _dl.last_extras() or {}
+    ref = next((c for c in ex if _dl.is_reference_name(c) and len(ex[c]) == n), None)
+    if ref and len(res.table) == n and any(v is not None for v in ex[ref]):
+        res.table.attrs["reference"] = {"label": ref, "values": list(ex[ref])}
 
 
 def _attach_series(res, n, groups):
     from app.services import data_loader as _dl
     ex = _dl.last_extras() or {}
     id_col = next((c for c in ex if _dl._norm(c) in _dl.ID_NAMES and len(ex[c]) == n), None)
-    site_cols = [c for c in ex if _dl._norm(c) in _dl.GROUP_NAMES and len(ex[c]) == n]
+    site_cols = [c for c in ex if _dl._norm(c) in _dl.PRIMARY_NAMES and len(ex[c]) == n]
     if not id_col and not site_cols:
         return
     several = bool(groups) and len(groups) == n and len(set(groups)) > 1
@@ -308,6 +321,7 @@ def _view_payload(rid: str, k: int) -> dict:
             "category_columns": [c for c in extras if c in cats],
             "info_columns": [c for c in extras if c not in cats],
             "listing_columns": list(extras),
+            "reference_column": next((c for c in extras if _dl_is_reference(c)), None),
             "large": {"result_id": rid, "index": k, "count": len(sensors),
                       "total_rows": int(len(entry["table"])), "overall": overall, "sensors": sensors}}
 
@@ -542,6 +556,7 @@ import json as _dl_json
 from flask import request as _dl_request
 from app.services.data_loader import last_extras as _dl_last_extras, reset_extras as _dl_reset_extras
 from app.services.data_loader import last_categories as _dl_last_categories
+from app.services.data_loader import is_reference_name as _dl_is_reference
 
 
 @api_bp.before_request
@@ -572,6 +587,9 @@ def _dl_add_category_columns(response):
         data["category_columns"] = [c for c in cols if c in cats]        # filter buttons (Day/Night, ...)
         data["info_columns"] = [c for c in cols if c not in cats]        # shown only (Site, SensorCategory, SensorID)
         data["listing_columns"] = list(cols)                              # both, in the file's order
+        ref = next((c for c in cols if _dl_is_reference(c)), None)
+        if ref:
+            data["reference_column"] = ref                                # outside temperature: red line on the charts
         response.set_data(_dl_json.dumps(data))
     except Exception:
         pass  # never break the analysis because of the listing extras
@@ -852,14 +870,16 @@ def chart_3d():
     if len(rows) > CHART3D_MAX_ROWS:
         return jsonify({"error": f"Too many readings for one 3D image ({len(rows):,}); "
                                  f"choose a smaller page (up to {CHART3D_MAX_ROWS:,})."}), 400
-    keep = ("Timestamp", "Value", "MovingAverage", "UpperLimit", "LowerLimit", "State")
+    keep = ("Timestamp", "Value", "MovingAverage", "UpperLimit", "LowerLimit", "State", "Outside")
     df = pd.DataFrame([{k: r.get(k) for k in keep} for r in rows if isinstance(r, dict)])
+    outside = str(data.get("outside_label") or "")[:120]          # outside temperature: bright red line
     show = data.get("show") if isinstance(data.get("show"), dict) else {}
     show = {k: bool(show.get(k, True)) for k in ("value", "ma", "limits", "extremes")}
     txt = lambda k, n: str(data.get(k) or "")[:n]  # noqa: E731
     try:
         png = charts3d.explorer_chart(df, txt("title", 160) or "Extreme & Change Analysis", txt("subtitle", 240),
-                                      txt("value_label", 80) or "Value", show, txt("footer", 200))
+                                      txt("value_label", 80) or "Value", show, txt("footer", 200),
+                                      outside_label=outside)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": f"Could not draw the 3D chart: {exc}"}), 500
     return Response(png, mimetype="image/png", headers={"Cache-Control": "no-store"})
