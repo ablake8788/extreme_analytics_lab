@@ -3,11 +3,12 @@
  *
  *   Site | SensorCategory | SensorID | Date | Time | Timezone | Timestamp (UTC) | Day/Night | AHU 1 (channel 0)
  *
- * Step 2 gets one dropdown per column that splits the file (Site, SensorCategory):
+ * Step 2 gets one dropdown per column that splits the file (Site, SensorCategory, SensorID):
  * each analysis - and every report, listing, export and history save made from it -
- * uses only the readings of the chosen site and sensor category, never a mix.
- * The choice is sent as "filters": {"Site": "...", "SensorCategory": "..."} with every
- * request that carries value_column. SensorID is only shown (a per-reading ID).
+ * uses only the readings of the chosen site, sensor category and sensor, never a mix.
+ * The choice is sent as "filters": {"Site": "...", "SensorCategory": "...", "SensorID": "..."}
+ * with every request that carries value_column. SensorID gets a dropdown (one sensor or
+ * All sensors) when it names sensors; a per-reading ID column is only shown.
  * "All sites" (value "__all__") keeps every site: the server analyses each site on its
  * own and joins the results (the listing then has a Site filter).
  * Files without these columns see nothing new.
@@ -19,7 +20,8 @@
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const ALL = '__all__';
   let groups = [], combos = [], choice = {}, box = null, lastKey = '';
-  const allLabel = (col) => (/^site/i.test(col) ? 'All sites' : `All (${col})`);
+  const isId = (col) => /^sensor[\s_-]*id$/i.test(String(col).trim());
+  const allLabel = (col) => (/^site/i.test(col) ? 'All sites' : isId(col) ? 'All sensors' : `All (${col})`);
 
   function token() { try { return currentToken; } catch (e) { return null; } }   // app.js
 
@@ -50,7 +52,7 @@
     b.hidden = false;
     b.innerHTML = `
       <div class="group-title" style="margin-top:6px">Site and sensor</div>
-      <div class="controls">${groups.map((g, i) => {
+      <div class="controls" style="grid-template-columns:repeat(auto-fill,minmax(340px,1fr))">${groups.map((g, i) => {
         const avail = matching(i);
         const vals = [...new Map(avail.map((c) => [c.values[g.column], 0])).keys()];
         if (vals.length > 1) vals.unshift(ALL);                        // "All sites"
@@ -58,14 +60,14 @@
         const count = (v) => avail.filter((c) => v === ALL || c.values[g.column] === v).reduce((n, c) => n + c.count, 0);
         const label = (v) => (v === ALL ? allLabel(g.column) : v);
         return `<div><label for="sf_${i}">${esc(g.column)}</label>
-          <select id="sf_${i}" data-col="${esc(g.column)}" style="min-width:280px"${vals.length < 2 ? ' disabled' : ''}>
+          <select id="sf_${i}" data-col="${esc(g.column)}" style="width:100%"${vals.length < 2 ? ' disabled' : ''}>
           ${vals.map((v) => `<option value="${esc(v)}"${v === choice[g.column] ? ' selected' : ''}>${esc(label(v))} (${count(v).toLocaleString()} rows)</option>`).join('')}
           </select></div>`;
       }).join('')}</div>
       <p class="muted" style="margin-top:-8px">${!several ? 'Every row of this file belongs to this site and sensor.'
         : Object.values(choice).includes(ALL)
-          ? 'All chosen: each site / sensor is analysed on its own (its own limits and extremes) and the results are shown together. Save to history works per site.'
-          : `This file holds ${combos.length} site / sensor combinations${sites > 1 ? ` across ${sites} sites` : ''} - choose one, or All sites to see them together.`}</p>`;
+          ? 'All chosen: each site / sensor is analysed on its own (its own limits and extremes) and the results are shown together. Save to history saves one run per sensor.'
+          : `This file holds ${combos.length} site / sensor combinations${sites > 1 ? ` across ${sites} sites` : ''} - choose one, or All to see them together.`}</p>`;
     b.querySelectorAll('select[data-col]').forEach((sel) => {
       sel.onchange = () => {
         choice[sel.dataset.col] = sel.value;
@@ -98,7 +100,17 @@
   // {column: value} for the requests, or null when the file has no such columns
   window.TAL_seriesFilters = () => (groups.length ? Object.assign({}, choice) : null);
   // "Site - Sensor category" of the chosen series (report titles / locations)
-  window.TAL_seriesLabel = () => (groups.length ? groups.map((g) => (choice[g.column] === ALL ? allLabel(g.column) : choice[g.column])).filter(Boolean).join(' - ') : '');
+  // (the SensorID itself is left out: it is long, and the reports name it next to the site)
+  // ("All sites" + one SensorID names that sensor's own site)
+  window.TAL_seriesLabel = () => {
+    if (!groups.length) return '';
+    const hit = matching(groups.length);
+    return groups.filter((g) => !isId(g.column)).map((g) => {
+      if (choice[g.column] !== ALL) return choice[g.column];
+      const vals = [...new Set(hit.map((c) => c.values[g.column]))];
+      return vals.length === 1 ? vals[0] : allLabel(g.column);
+    }).filter(Boolean).join(' - ');
+  };
 
   // new upload or sheet: the Value column list is filled again
   function watch() {

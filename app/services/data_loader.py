@@ -66,16 +66,32 @@ MAX_CATEGORY_VALUES = 12
 GROUP_NAMES = ("site", "sitename", "sensorcategory", "sensorname")
 ID_NAMES = ("sensorid", "readingid", "deviceid", "pointid", "recordid")
 MAX_GROUP_VALUES = 500
+# ID columns that name a SENSOR (the same ID on many readings) also get a step 2 dropdown
+# (one SensorID, or All). A per-reading ID (almost every value different) stays shown only.
+PICK_ID_NAMES = ("sensorid",)
+MAX_ID_CHOICES = 50
 
 
 def _norm(name) -> str:
     return "".join(ch for ch in str(name).lower() if ch.isalnum())
 
 
+def _sensor_id_column(df: pd.DataFrame, c) -> bool:
+    """A SensorID column that names sensors: few values, each on many readings."""
+    if _norm(c) not in PICK_ID_NAMES:
+        return False
+    vals = df[c].dropna().astype(str).str.strip()
+    vals = vals[vals != ""]
+    n = vals.nunique()
+    return 1 <= n <= MAX_ID_CHOICES and n * 2 <= len(vals)
+
+
 def group_columns(df: pd.DataFrame) -> list:
-    """Columns that split the file into series (Site, SensorCategory, ...), in file order."""
-    return [c for c in df.columns if _norm(c) in GROUP_NAMES and not pd.api.types.is_numeric_dtype(df[c])
-            and 1 <= df[c].dropna().astype(str).str.strip().nunique() <= MAX_GROUP_VALUES]
+    """Columns that split the file into series (Site, SensorCategory, SensorID ...), in file order."""
+    return [c for c in df.columns
+            if (_norm(c) in GROUP_NAMES and not pd.api.types.is_numeric_dtype(df[c])
+                and 1 <= df[c].dropna().astype(str).str.strip().nunique() <= MAX_GROUP_VALUES)
+            or _sensor_id_column(df, c)]
 
 
 def info_columns(df: pd.DataFrame) -> list:
@@ -137,6 +153,22 @@ def _all_columns(df: pd.DataFrame, filters) -> list:
         return []
     return [c for c, v in filters.items() if v == ALL and c in df.columns and c in group_columns(df)
             and df[c].dropna().astype(str).str.strip().nunique() > 1]
+
+
+def _key_columns(rows: pd.DataFrame, all_cols: list) -> list:
+    """The columns that name each separately analysed series when something is set to All.
+    SensorID only counts when it splits the readings further (two sensors at one site); then the
+    Site goes in front of it so the series reads "Site - SensorID"."""
+    ids = [c for c in all_cols if _norm(c) in ID_NAMES]
+    base = [c for c in all_cols if c not in ids]
+    if not ids:
+        return base
+    def n(cols):
+        return len(rows[cols].astype(str).drop_duplicates()) if cols else 1
+    if n(base + ids) <= n(base):
+        return base                                    # one SensorID per site: "Site" stays the name
+    site = [c for c in rows.columns if _norm(c) in ("site", "sitename") and c not in base]
+    return site + base + ids
 
 
 def last_categories():
@@ -332,6 +364,18 @@ def list_sheets(path: str) -> list:
 
 
 def _list_sheets(path: str) -> list:
+    # The sheet names are in xl/workbook.xml: read just that (openpyxl's ExcelFile also
+    # scans every sheet - close to a minute for a 500,000-row workbook).
+    try:
+        import zipfile
+        import xml.etree.ElementTree as ET
+        with zipfile.ZipFile(path) as z:
+            root = ET.fromstring(z.read("xl/workbook.xml"))
+        names = [el.get("name") for el in root.iter() if el.tag.rsplit("}", 1)[-1] == "sheet" and el.get("name")]
+        if names:
+            return names
+    except Exception:  # noqa: BLE001 - unusual file: the standard reader decides
+        pass
     try:
         xl = pd.ExcelFile(path, engine="openpyxl")
         return xl.sheet_names
@@ -393,8 +437,11 @@ def extract_series(df: pd.DataFrame, timestamp_col: str | None, value_col: str,
             raise DataLoadError("No readings fall inside the selected time period.")
 
     groups = None
-    if all_cols:   # "All sites": block by block in the order the sites first appear, time order inside
-        key = df.loc[combined.index, all_cols].astype(str).apply(lambda col: col.str.strip()).agg(" - ".join, axis=1)
+    key_cols = _key_columns(df.loc[combined.index], all_cols)
+    if key_cols:   # "All sites": block by block in the order the sites first appear, time order inside
+        # vectorised "Site - SensorID" label (a row-by-row join took minutes on 500k readings)
+        parts = [df.loc[combined.index, c].astype(str).str.strip() for c in key_cols]
+        key = parts[0].str.cat(parts[1:], sep=" - ") if len(parts) > 1 else parts[0]
         order = {k: i for i, k in enumerate(dict.fromkeys(key))}
         pos = np.argsort(key.map(order).to_numpy(), kind="stable")
         combined = combined.iloc[pos]
@@ -403,14 +450,26 @@ def extract_series(df: pd.DataFrame, timestamp_col: str | None, value_col: str,
 
     info = info_columns(df)
     cats = [c for c in category_columns(df) if c not in info]
-    cats += [c for c in all_cols if df[c].dropna().astype(str).str.strip().nunique() <= MAX_CATEGORY_VALUES]   # Site filter in the listing
-    extras = {c: [None if pd.isna(v) else str(v).strip() for v in df.loc[combined.index, c]]
-              for c in info + cats}
+    cats += [c for c in all_cols if _norm(c) not in ID_NAMES       # Site filter in the listing (not SensorID)
+             and df[c].dropna().astype(str).str.strip().nunique() <= MAX_CATEGORY_VALUES]
+    extras = {c: _text_list(df.loc[combined.index, c]) for c in info + cats}
     _LAST_EXTRAS.set(extras or None)
     _LAST_CATS.set(cats)
     _LAST_META.set(_series_meta(df, combined.index, value_col))
 
     return list(combined["ts"]), list(combined["val"])
+
+
+def _by_unique(col: pd.Series, conv) -> list:
+    """[conv(v) for v in col], converting each distinct value once (a 500,000-reading
+    file has only a few sites / sensors / Day-Night values)."""
+    codes, uniques = pd.factorize(col, use_na_sentinel=True)
+    mapped = [conv(u) for u in uniques] + [None]          # code -1 (blank) -> None
+    return [mapped[k] for k in codes.tolist()]
+
+
+def _text_list(col: pd.Series) -> list:
+    return _by_unique(col, lambda v: None if _is_blank(v) else str(v).strip())
 
 
 def _plain(v):
@@ -446,7 +505,7 @@ def _series_meta(df: pd.DataFrame, idx, value_col: str) -> dict:
     for c in df.columns:
         if c in skip or (pd.api.types.is_numeric_dtype(df[c]) and c != epoch_col):
             continue
-        meta["context"][c] = [_plain(v) for v in df.loc[idx, c]]
+        meta["context"][c] = _by_unique(df.loc[idx, c], _plain)
     return meta
 
 
@@ -695,7 +754,12 @@ def _combine_date_time(dates: pd.Series, times: pd.Series) -> pd.Series:
     d = pd.to_datetime(dates, errors="coerce")
     if d.isna().mean() > 0.5:  # text dates like 08/01/2025
         d = pd.to_datetime(dates.astype(str), format="%m/%d/%Y", errors="coerce")
-    t = times.map(_time_to_timedelta)
+    vals = times.tolist()
+    if vals and all(type(v) is _dt.time for v in vals):          # the usual case: Excel times
+        secs = [v.hour * 3600 + v.minute * 60 + v.second + v.microsecond / 1e6 for v in vals]
+        t = pd.Series(pd.to_timedelta(secs, unit="s"), index=times.index)
+    else:
+        t = times.map(_time_to_timedelta)
     return d.dt.normalize() + pd.to_timedelta(t)
 
 

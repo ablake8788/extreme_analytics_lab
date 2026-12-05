@@ -56,6 +56,8 @@ def _attach_series(res, n, groups):
             label = " - ".join(dict.fromkeys(str(v) for c in site_cols for v in {x for x in ex[c][a:b] if x}))
         ids = sorted({str(v) for v in (ex[id_col][a:b] if id_col else []) if v not in (None, "")})
         sensor = ids[0] if len(ids) == 1 else (f"{len(ids)} sensor IDs" if ids else "")
+        if several and sensor and label.endswith(" - " + sensor):     # "Site - SensorID": the ID is shown on its own
+            label = label[: -len(" - " + sensor)]
         rows = per[k]["row_count"] if per else len(res.table)
         extreme = per[k]["extreme_periods"] if per else res.summary.get("extreme_periods", 0)
         series.append({"group": label, "sensor_id": sensor, "row_count": int(rows), "extreme_periods": int(extreme)})
@@ -262,14 +264,64 @@ def analyze():
     except (KeyError, ValueError, TypeError) as exc:
         return jsonify({"error": f"Invalid parameters: {exc}"}), 400
 
-    records = _fast_records(result.table)
     gaps, removed = _gaps_payload(timestamps, values, result, ext_params)
     history = _save_history(data, result, ext_params, chg_params, weights, gaps)
 
-    out = {"summary": result.summary, "rows": records, "gaps": gaps,
-           "removed_rows": [_clean_record(r) for r in removed]}
+    if _is_large(result):       # many sensors: summary of each + the readings of one sensor
+        from app.services import result_cache
+        from app.services.data_loader import last_categories, reset_extras
+        rid = result_cache.put(result.table, result.summary, last_extras(), last_categories(), gaps,
+                               [_clean_record(r) for r in removed])
+        reset_extras()
+        out = _view_payload(rid, 0)
+    else:
+        out = {"summary": result.summary, "rows": _fast_records(result.table), "gaps": gaps,
+               "removed_rows": [_clean_record(r) for r in removed]}
     if history is not None:
         out["history"] = history
+    return jsonify(out)
+
+
+def _is_large(result) -> bool:
+    limit = int(getattr(Config, "LARGE_RESULT_ROWS", 0) or 0)
+    groups = (result.summary or {}).get("groups") or []
+    return limit > 0 and len(result.table) > limit and len(groups) > 1 \
+        and sum(int(g.get("row_count") or 0) for g in groups) == len(result.table)
+
+
+def _view_payload(rid: str, k: int) -> dict:
+    """The /api/analyze answer for sensor k of a large result: the same keys as a normal
+    analysis (so every panel works unchanged) plus "large" with every sensor's counts."""
+    from app.services import result_cache
+    entry = result_cache.get(rid)
+    if entry is None:
+        raise DataLoadError("These results are no longer in memory. Please run the analysis again.")
+    table, extras, summary, gaps, removed = result_cache.view_parts(entry, k)
+    rows = _fast_records(table)
+    for name, vals in extras.items():          # Site / SensorID / Day/Night columns of the listing
+        for row, v in zip(rows, vals):
+            row[name] = v
+    cats = set(entry["categories"])
+    overall = {key: v for key, v in entry["summary"].items() if key not in ("groups",)}
+    sensors = result_cache.overview(entry)
+    return {"summary": summary, "rows": rows, "gaps": gaps, "removed_rows": removed,
+            "category_columns": [c for c in extras if c in cats],
+            "info_columns": [c for c in extras if c not in cats],
+            "listing_columns": list(extras),
+            "large": {"result_id": rid, "index": k, "count": len(sensors),
+                      "total_rows": int(len(entry["table"])), "overall": overall, "sensors": sensors}}
+
+
+@api_bp.post("/analyze/view")
+def analyze_view():
+    """Readings of another sensor of a large result (see _view_payload)."""
+    data = request.get_json(force=True) or {}
+    try:
+        out = _view_payload(str(data.get("result_id") or ""), int(data.get("series", 0)))
+    except DataLoadError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except (IndexError, ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
     return jsonify(out)
 
 

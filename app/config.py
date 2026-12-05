@@ -21,6 +21,9 @@ class Config:
 
     UPLOAD_DIR = PROJECT_ROOT / _ini.get("data", "upload_folder", fallback="uploads")
     MAX_UPLOAD_MB = _ini.getint("data", "max_upload_mb", fallback=25)
+    # An "All sensors" analysis with more rows than this is shown one sensor at a time
+    # (summary of every sensor + the readings of the sensor picked); 0 = always send everything
+    LARGE_RESULT_ROWS = _ini.getint("data", "large_result_rows", fallback=50000)
 
     # Default parameters, used to pre-fill the form
     K_E = _ini.getfloat("defaults", "k_e", fallback=2.0)

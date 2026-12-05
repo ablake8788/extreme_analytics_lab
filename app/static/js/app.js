@@ -156,11 +156,23 @@ function badgeFor(state) {
   return `<span class="badge badge-normal">${state}</span>`;
 }
 
-function renderResults(data) {
+// Big results stay light in the browser: the plain results table shows the first rows
+// only (the Data listing below pages through all of them) and the simple line chart is
+// skipped for very long series (the chart explorer draws them page by page).
+const MAX_TABLE_ROWS = 2000;
+const MAX_LINE_CHART_ROWS = 20000;
+let largeResult = null;       // data.large of the results on screen ("All sensors" shown one sensor at a time)
+let lastHistory = null;       // history answer of the analysis on screen (a sensor view has none of its own)
+
+function renderResults(data, isView) {
   $('resultsPanel').style.display = 'block';
-  window.TAL_ANALYSIS_SEQ += 1;
-  window.TAL_HISTORY_RUN_ID = data.history && data.history.run_id ? data.history.run_id : null;
-  const s = data.summary;
+  if (!isView) {
+    window.TAL_ANALYSIS_SEQ += 1;
+    window.TAL_HISTORY_RUN_ID = data.history && data.history.run_id ? data.history.run_id : null;
+    lastHistory = data.history || null;
+  }
+  largeResult = data.large || null;
+  const s = largeResult ? largeResult.overall : data.summary;
   const items = [
     ['Rows analyzed', s.row_count],
     ['Baseline method', s.baseline_method],
@@ -174,13 +186,16 @@ function renderResults(data) {
   if (s.skipped_readings !== undefined) items.push(['Removed (time gap > ' + s.max_gap_minutes + ' min)', s.skipped_readings]);
   $('summaryGrid').innerHTML = items.map(([label, value]) =>
     `<div class="summary-item"><div class="label">${label}</div><div class="value">${value}</div></div>`
-  ).join('') + (s.max_gap_note && s.max_gap_note !== 'Max time gap is off.'
+  ).join('') + (s.max_gap_note && s.max_gap_note !== 'Max time gap is off.' && !largeResult
     ? `<div class="summary-item" style="grid-column:1/-1"><div class="label">Max time gap</div><div class="value" style="font-size:13px;font-weight:500">${s.max_gap_note}</div></div>` : '')
-    + historyNote(data.history);
+    + historyNote(isView ? lastHistory : data.history);
 
-  const rows = data.rows;
+  renderSensorPanel(largeResult, data.summary);
+
+  const rows = data.rows || [];
+  const shown = rows.length > MAX_TABLE_ROWS ? rows.slice(0, MAX_TABLE_ROWS) : rows;
   const tbody = document.querySelector('#resultsTable tbody');
-  tbody.innerHTML = rows.map(r => `<tr>
+  tbody.innerHTML = shown.map(r => `<tr>
     <td>${r.Timestamp}</td>
     <td>${fmt(r.Value)}</td>
     <td>${fmt(r.ZScore)}</td>
@@ -190,9 +205,105 @@ function renderResults(data) {
     <td>${r.AbnormalChangeFlag ? 'Yes' : ''}</td>
     <td>${fmt(r.MaterialityScore)}</td>
   </tr>`).join('');
+  const note = $('resultsTableNote');
+  if (note) note.textContent = shown.length < rows.length
+    ? `Showing the first ${shown.length.toLocaleString()} of ${rows.length.toLocaleString()} rows.` : '';
 
-  drawChart(rows, data.summary && data.summary.series);   // one colour per site / SensorID
+  if (rows.length <= MAX_LINE_CHART_ROWS) {
+    drawChart(rows, data.summary && data.summary.series);   // one colour per site / SensorID
+  } else if (chartInstance) {
+    chartInstance.destroy();
+    chartInstance = null;
+  }
 }
+
+// ---- Large "All sensors" results: a sensor picker and one line per sensor ----
+const spEsc = (t) => String(t == null ? '' : t).replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+const spNum = (v) => (v === null || v === undefined ? '' : Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 }));
+const SP_COLUMNS = [
+  ['index', '#'], ['group', 'Site'], ['sensor_id', 'SensorID'], ['row_count', 'Rows'],
+  ['extreme_periods', 'Extreme'], ['persistent_periods', 'Persistent'], ['confirmed_shift_periods', 'Confirmed shifts'],
+  ['abnormal_change_periods', 'Abnormal changes'], ['material_extreme_periods', 'Material extremes'], ['max_abs_zscore', 'Max |Z|'],
+];
+let spSort = { key: 'index', dir: 1 };
+let spOpen = true;
+
+function renderSensorPanel(large, viewSummary) {
+  const box = $('sensorPanel');
+  if (!box) return;
+  if (!large || !Array.isArray(large.sensors) || !large.sensors.length) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  const k = large.index;
+  const cur = large.sensors[k] || {};
+  const label = (x) => `${x.index + 1}. ${x.group}${x.sensor_id ? ' - ' + x.sensor_id : ''}`;
+  const list = large.sensors.slice().sort((a, b) => {
+    const va = a[spSort.key], vb = b[spSort.key];
+    const c = (typeof va === 'number' || typeof vb === 'number') ? (Number(va) || 0) - (Number(vb) || 0)
+      : String(va || '').localeCompare(String(vb || ''));
+    return c * spSort.dir || a.index - b.index;
+  });
+  const vs = viewSummary || {};
+  box.innerHTML = `
+    <div class="sp-bar">
+      <strong>Sensor</strong>
+      <button type="button" class="secondary" data-sp="prev" ${k <= 0 ? 'disabled' : ''} title="Previous sensor">&#9664;</button>
+      <select data-sp="pick">${large.sensors.map((x) => `<option value="${x.index}" ${x.index === k ? 'selected' : ''}>${spEsc(label(x))}</option>`).join('')}</select>
+      <button type="button" class="secondary" data-sp="next" ${k >= large.count - 1 ? 'disabled' : ''} title="Next sensor">&#9654;</button>
+      <span data-sp="status" class="muted" style="margin:0"></span>
+    </div>
+    <p class="sp-note">${large.count.toLocaleString()} sensors, ${spNum(large.total_rows)} rows in all. The cards above count every sensor;
+      the chart and the data listing below show <strong>${spEsc(label(cur))}</strong> (${spNum(vs.row_count)} rows,
+      ${spNum(vs.extreme_periods)} extreme, ${spNum(vs.persistent_periods)} persistent) - pick another sensor to see its readings.</p>
+    <details data-sp="all" ${spOpen ? 'open' : ''}>
+      <summary>All sensors - click a row to show that sensor</summary>
+      <div class="sp-wrap"><table>
+        <thead><tr>${SP_COLUMNS.map(([key, name]) => `<th data-key="${key}">${name}${spSort.key === key ? (spSort.dir > 0 ? ' &#9650;' : ' &#9660;') : ''}</th>`).join('')}</tr></thead>
+        <tbody>${list.map((x) => `<tr data-k="${x.index}" class="${x.index === k ? 'sp-current' : ''}">${SP_COLUMNS.map(([key]) =>
+          `<td>${key === 'index' ? x.index + 1 : (typeof x[key] === 'number' ? spNum(x[key]) : spEsc(x[key]))}</td>`).join('')}</tr>`).join('')}</tbody>
+      </table></div>
+    </details>`;
+  box.style.display = 'block';
+  box.querySelector('[data-sp=prev]').onclick = () => showSensor(k - 1);
+  box.querySelector('[data-sp=next]').onclick = () => showSensor(k + 1);
+  box.querySelector('[data-sp=pick]').onchange = (e) => showSensor(Number(e.target.value));
+  box.querySelector('[data-sp=all]').ontoggle = (e) => { spOpen = e.target.open; };
+  box.querySelectorAll('th[data-key]').forEach((th) => {
+    th.onclick = () => {
+      const key = th.dataset.key;
+      spSort = spSort.key === key ? { key, dir: -spSort.dir } : { key, dir: key === 'index' || key === 'group' || key === 'sensor_id' ? 1 : -1 };
+      renderSensorPanel(largeResult, viewSummary);
+    };
+  });
+  box.querySelectorAll('tr[data-k]').forEach((tr) => { tr.onclick = () => showSensor(Number(tr.dataset.k)); });
+}
+
+let sensorLoading = false;
+async function showSensor(k) {
+  if (!largeResult || !lastAnalyzePayload || sensorLoading) return;
+  if (!(k >= 0 && k < largeResult.count) || k === largeResult.index) return;
+  const st = document.querySelector('#sensorPanel [data-sp=status]');
+  if (st) st.textContent = 'Loading...';
+  sensorLoading = true;
+  try {
+    const res = await fetch('/api/analyze/view', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({}, lastAnalyzePayload, { result_id: largeResult.result_id, series: k })),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    renderResults(data, true);
+  } catch (e) {
+    const st2 = document.querySelector('#sensorPanel [data-sp=status]');
+    if (st2) st2.textContent = e.message;
+  } finally {
+    sensorLoading = false;
+  }
+}
+window.TAL_showSensor = showSensor;
 
 // History database (SQL Server). [history] enabled = true shows a "Save to history" button
 // after each analysis (auto_save = true saves every analysis without clicking).

@@ -375,3 +375,76 @@ def test_history_summary_rows_put_every_sensor_on_one_time_line():
     assert len(both) == 6
     assert rows[2]["ExtremeFlag"] and rows[2]["State"] == "Extreme triggered"   # Jensen Beach's first reading (00:30)
     assert rows[7]["State"] == "Persistent"                                      # Pickerington's last (01:45)
+
+
+# ------------------------------------------------------------------ SensorID dropdown
+def _sensor_file(path, sensors):
+    """sensors: [(site, sensor_id, rows, base value)] - each SensorID on many readings."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Site", "SensorCategory", "SensorID", "Date", "Time", "Timezone", "Timestamp (UTC)", "Day/Night", VALUE])
+    t0 = datetime(2026, 4, 1, 6, 0)
+    for site, sid, n, base in sensors:
+        for i in range(n):
+            tt = t0 + timedelta(minutes=15 * i)
+            ws.append([site, "AHU1 temperature", sid, datetime(tt.year, tt.month, tt.day), tt.time(), "America/New_York",
+                       int((tt + timedelta(hours=4)).timestamp()), "Day" if 7 <= tt.hour < 19 else "Night", base + (i % 5) * .5])
+    wb.save(path)
+    return str(path)
+
+
+PICK, JENSEN = "FFEF4075-E09F-48A4-B901-7A6A73CCA62B", "0D67DB89-EC85-4B9B-86D5-25CD90B05CB3"
+
+
+def test_sensor_id_gets_a_dropdown_when_it_names_sensors(tmp_path):
+    df = dl.read_table(_sensor_file(tmp_path / "two.xlsx", [("La-Z-Boy Pickerington", PICK, 80, 68),
+                                                              ("La-Z-Boy Jensen Beach", JENSEN, 60, 73)]))
+    assert dl.group_columns(df) == ["Site", "SensorCategory", "SensorID"]
+    combos = dl.group_combos(df)
+    assert [c["values"]["SensorID"] for c in combos] == [PICK, JENSEN] and [c["count"] for c in combos] == [80, 60]
+    # one sensor: only its readings
+    _, vals = dl.extract_series(df, None, _value_col(df), filters={"Site": dl.ALL, "SensorCategory": "AHU1 temperature", "SensorID": JENSEN})
+    assert len(vals) == 60 and min(vals) >= 73
+    # All sites + All sensors: one series per site, still named by the site (the ID is shown next to it)
+    _, vals = dl.extract_series(df, None, _value_col(df), filters={"Site": dl.ALL, "SensorCategory": "AHU1 temperature", "SensorID": dl.ALL})
+    assert len(vals) == 140 and list(dict.fromkeys(dl.last_series_groups())) == ["La-Z-Boy Pickerington", "La-Z-Boy Jensen Beach"]
+    assert "SensorID" not in dl.last_categories()                    # no GUID filter buttons in the listing
+
+
+def test_two_sensors_at_one_site_are_analysed_separately(tmp_path):
+    other = "11111111-2222-3333-4444-555555555555"
+    df = dl.read_table(_sensor_file(tmp_path / "one_site.xlsx", [("La-Z-Boy Pickerington", PICK, 50, 68),
+                                                                   ("La-Z-Boy Pickerington", other, 40, 80)]))
+    assert dl.group_columns(df) == ["Site", "SensorCategory", "SensorID"]
+    _, vals = dl.extract_series(df, None, _value_col(df), filters={"Site": "La-Z-Boy Pickerington", "SensorCategory": "AHU1 temperature", "SensorID": dl.ALL})
+    assert list(dict.fromkeys(dl.last_series_groups())) == [f"La-Z-Boy Pickerington - {PICK}", f"La-Z-Boy Pickerington - {other}"]
+    _, vals = dl.extract_series(df, None, _value_col(df), filters={"Site": "La-Z-Boy Pickerington", "SensorID": other})
+    assert len(vals) == 40 and min(vals) >= 80
+
+
+def test_two_sensors_one_site_through_the_api(tmp_path):
+    from app import create_app
+    other = "11111111-2222-3333-4444-555555555555"
+    path = _sensor_file(tmp_path / "one_site_api.xlsx", [("La-Z-Boy Pickerington", PICK, 50, 68), ("La-Z-Boy Pickerington", other, 40, 80)])
+    app = create_app()
+    app.config["TESTING"] = True
+    c = app.test_client()
+    with open(path, "rb") as fh:
+        up = c.post("/api/upload", data={"file": (fh, "one_site.xlsx")}, content_type="multipart/form-data").get_json()
+    assert [g["column"] for g in up["groups"]] == ["Site", "SensorCategory", "SensorID"]
+    col = next(x for x in up["columns"] if x.startswith(VALUE))
+    body = {"token": up["token"], "sheet": (up.get("sheets") or [""])[0], "value_column": col,
+            "filters": {"Site": "La-Z-Boy Pickerington", "SensorCategory": "AHU1 temperature", "SensorID": dl.ALL}}
+    r = c.post("/api/analyze", json=body)
+    d = r.get_json()
+    assert r.status_code == 200, d
+    series = d["summary"]["series"]
+    assert [(s["group"], s["sensor_id"]) for s in series] == [("La-Z-Boy Pickerington", PICK), ("La-Z-Boy Pickerington", other)]
+    assert [s["row_count"] for s in series] == [50, 40]
+
+
+def test_per_reading_ids_stay_shown_only(tmp_path):
+    p = tmp_path / "ids.csv"
+    p.write_text("Site,SensorID,Timestamp,Value\n" + "".join(f"A,ID-{i:04d},2025-01-01 {i % 24:02d}:00,{i}\n" for i in range(40)))
+    df = dl.read_table(str(p))
+    assert dl.group_columns(df) == ["Site"] and dl.info_columns(df) == ["Site", "SensorID"]
