@@ -219,7 +219,8 @@ def outside_bullets(f: dict) -> list:
                    + (f"; it is largest around hour {o['largest_gap_hour']} and smallest around hour {o['smallest_gap_hour']}."
                       if o.get("largest_gap_hour") is not None else "."))
     if o.get("correlation_with_value") is not None:
-        out.append(f"The value follows the outside temperature only {o['relationship']}ly (correlation {o['correlation_with_value']})"
+        verb = "follows" if o["correlation_with_value"] > 0 else "moves against"
+        out.append(f"The value {verb} the outside temperature {o['relationship']}ly (correlation {o['correlation_with_value']})"
                    if o["relationship"] in ("weak", "moderate", "strong") else
                    f"The value hardly follows the outside temperature (correlation {o['correlation_with_value']}): "
                    "it looks driven by its schedule or setpoint rather than the weather - a hypothesis to check, not a conclusion.")

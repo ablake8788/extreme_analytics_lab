@@ -103,7 +103,12 @@ def reference_series(table: pd.DataFrame, value_label: str = ""):
     vals = pd.to_numeric(pd.Series(ref["values"], dtype="object"), errors="coerce").astype(float)
     if vals.notna().sum() < 2:
         return None
-    vals = vals.interpolate(limit=8, limit_area="inside")
+    blocks = series_blocks(table)
+    if blocks:
+        for a, b, _, _ in blocks:
+            vals.iloc[a:b] = vals.iloc[a:b].interpolate(limit=8, limit_area="inside").to_numpy()
+    else:
+        vals = vals.interpolate(limit=8, limit_area="inside")
     unit = lambda s: (str(s).rsplit("[", 1)[1].rstrip("]").strip().lower() if "[" in str(s) else "")  # noqa: E731
     same = not unit(ref["label"]) or not unit(value_label) or unit(ref["label"]) == unit(value_label)
     label = str(ref["label"]).strip()
@@ -157,6 +162,16 @@ def _unit_text(label: str) -> str:
     return {"fahrenheit": "°F", "celsius": "°C"}.get(u.lower(), u)
 
 
+def short_series_names(labels: list) -> list:
+    """Site names for legends and notes; the start of the SensorID is added where two series share a site."""
+    sites = [str(x).split(" · ")[0] for x in labels]
+    out = []
+    for lab, site in zip(labels, sites):
+        sid = str(lab).split("SensorID ", 1)[1] if "SensorID " in str(lab) else ""
+        out.append(f"{site} ({sid[:8]})" if sites.count(site) > 1 and sid else site)
+    return out
+
+
 def outside_gap_stats(table: pd.DataFrame, value_label: str = "") -> list:
     """Gap between the outside temperature and the measured value (outside − value) for each
     site / sensor of an analysis table: [{label, readings, mean_gap, max_gap, max_time, min_gap,
@@ -169,7 +184,8 @@ def outside_gap_stats(table: pd.DataFrame, value_label: str = "") -> list:
     v = pd.to_numeric(table["Value"], errors="coerce").to_numpy(float)
     t = pd.to_datetime(table["Timestamp"], errors="coerce")
     out = []
-    for a, b, label, _ in (series_blocks(table) or [(0, len(table), value_label or "Value", "")]):
+    blocks = series_blocks(table) or [(0, len(table), value_label or "Value", "")]
+    for (a, b, _, _), label in zip(blocks, short_series_names([x[2] for x in blocks])):
         ob, vb, tb = o[a:b], v[a:b], t.iloc[a:b]
         m = np.isfinite(ob) & np.isfinite(vb)
         if m.sum() < 2:
@@ -177,7 +193,7 @@ def outside_gap_stats(table: pd.DataFrame, value_label: str = "") -> list:
         g = ob[m] - vb[m]
         tm = tb[m].reset_index(drop=True)
         i_max, i_min = int(np.argmax(g)), int(np.argmin(g))
-        out.append({"label": label.split(" · ")[0], "readings": int(m.sum()),
+        out.append({"label": label, "readings": int(m.sum()),
                     "mean_gap": round(float(g.mean()), 2), "max_gap": round(float(g[i_max]), 2),
                     "max_time": str(tm.iloc[i_max])[:16], "min_gap": round(float(g[i_min]), 2),
                     "min_time": str(tm.iloc[i_min])[:16], "outside_warmer_pct": round(100 * float((g > 0).mean()), 1),
@@ -229,7 +245,11 @@ def render_chart_png(table: pd.DataFrame, value_label: str, ext_params) -> bytes
     if ref:                                                  # outside temperature, bright red
         rlabel, rvals, same = ref
         ref_ax = ax if same else ax.twinx()
-        ref_ax.plot(xs, rvals, color=REFERENCE_COLOR, linewidth=1.7, label=rlabel, zorder=5)
+        names = short_series_names([x[2] for x in blocks])
+        for k, (a, b, _, _) in enumerate(blocks):            # one line per site / sensor: no jump back in time
+            seg = xs.iloc[a:b] if hasattr(xs, "iloc") else list(xs)[a:b]
+            ref_ax.plot(seg, rvals[a:b], color=REFERENCE_COLOR, linewidth=1.7, ls=REF_STYLES[k % len(REF_STYLES)],
+                        label="Outside temp" + (f" - {names[k]}" if len(blocks) > 1 else f" ({rlabel})"), zorder=5)
         if same:                                             # the gap between outside and the value, pale red
             vv = pd.to_numeric(t["Value"], errors="coerce").to_numpy(float)
             ok = np.isfinite(rvals) & np.isfinite(vv)
@@ -553,8 +573,9 @@ def generate_markdown_report(table: pd.DataFrame, summary: dict, ext_params, chg
             r = x.get("correlation")
             if r is None:
                 continue
-            how = ("hardly follows" if abs(r) < 0.2 else "weakly follows" if abs(r) < 0.4
-                   else "moderately follows" if abs(r) < 0.7 else "closely follows")
+            strength = "weakly" if abs(r) < 0.4 else "moderately" if abs(r) < 0.7 else "closely"
+            how = ("hardly follows" if abs(r) < 0.2 else f"{strength} follows" if r > 0
+                   else f"{strength} moves against")          # falls as it gets warmer outside
             lines.append(f"- {x['label']}: the value {how} the outside temperature (correlation {r:+.2f})"
                          + (" - it looks driven by its schedule or setpoint rather than the weather; a hypothesis to check, "
                             "not a conclusion." if abs(r) < 0.2 else "."))

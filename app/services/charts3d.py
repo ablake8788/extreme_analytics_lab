@@ -300,10 +300,18 @@ def analysis_chart(table: pd.DataFrame, value_label: str, ext_params) -> bytes:
         handles.append(Line2D([], [], color=color, lw=2.5, label=label))
     if has_band:
         handles.append(Patch(color=BAND, label="Normal range (upper/lower limit)"))
-    if ref:                              # outside temperature: a bright red line along the back wall
-        from app.services.data_loader import REFERENCE_COLOR
-        ax.plot(x, np.full(n, 1.02), ref[1], color=REFERENCE_COLOR, lw=1.6, zorder=6)
-        handles.append(Line2D([], [], color=REFERENCE_COLOR, lw=2.5, label=ref[0]))
+    if ref:                              # outside temperature: a bright red line along the back wall,
+        from app.services.data_loader import REFERENCE_COLOR     # one per site / sensor (solid, dashed ...)
+        from app.services.report_generator import REF_STYLES, short_series_names
+        names = short_series_names([x[2] for x in blocks])
+        for k, (a, b, label, _) in enumerate(blocks):
+            ys = ref[1][a:b]
+            if np.isfinite(ys).sum() < 2:
+                continue
+            ls = REF_STYLES[k % len(REF_STYLES)]
+            ax.plot(x[a:b], np.full(b - a, 1.02), ys, color=REFERENCE_COLOR, lw=1.6, ls=ls, zorder=6)
+            name = f"Outside temp - {names[k]}" if len(blocks) > 1 else ref[0]
+            handles.append(Line2D([], [], color=REFERENCE_COLOR, lw=2.5, ls=ls, label=name))
     size = 26 if n <= 300 else 14 if n <= 2000 else 8
     lane_of = np.zeros(n)
     for (a, b, _, _), y0 in zip(blocks, lanes):
