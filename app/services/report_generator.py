@@ -110,6 +110,90 @@ def reference_series(table: pd.DataFrame, value_label: str = ""):
     return label, vals.to_numpy(float), same
 
 
+REF_STYLES = ["-", "--", ":", "-."]         # one red line per site: solid, dashed, dotted ...
+
+
+def frame_reference(df: pd.DataFrame) -> str | None:
+    """The outside temperature column of a results frame (the app writes it next to the readings)."""
+    from app.services.data_loader import is_reference_name
+    for c in df.columns:
+        if is_reference_name(c) and pd.to_numeric(df[c], errors="coerce").notna().sum() >= 2:
+            return c
+    return None
+
+
+def same_units(ref_label: str, units: str) -> bool:
+    """Outside temperature drawn on the value's own scale unless its unit plainly differs."""
+    ru = str(ref_label).rsplit("[", 1)[1].rstrip("]").strip().lower() if "[" in str(ref_label) else ""
+    u = str(units or "").strip().lower().replace("°", "").replace("deg", "")
+    if not ru or not u:
+        return True
+    return ru in u or u in ru or (ru.startswith("f") and u.startswith("f")) or (ru.startswith("c") and u.startswith("c"))
+
+
+def reference_traces(df: pd.DataFrame, x) -> tuple:
+    """(column, [(label, xs, ys, linestyle)]): the outside temperature of each site / sensor of a
+    results frame, in time order, a few missing readings bridged; (None, []) when there is none."""
+    ref = frame_reference(df)
+    if not ref:
+        return None, []
+    vals = pd.to_numeric(df[ref], errors="coerce").to_numpy(float)
+    xa = np.asarray(x)
+    series = frame_series(df) or [("", None, np.ones(len(df), dtype=bool))]
+    out = []
+    for k, (label, _, m) in enumerate(series):
+        xi, vi = xa[m], vals[m]
+        o = np.argsort(xi, kind="stable")
+        xi, vi = xi[o], pd.Series(vi[o]).interpolate(limit=8, limit_area="inside").to_numpy(float)
+        if np.isfinite(vi).sum() < 2:
+            continue
+        name = ref + (f" - {label.split(' · ')[0]}" if len(series) > 1 and label else "")
+        out.append((name, xi, vi, REF_STYLES[k % len(REF_STYLES)]))
+    return ref, out
+
+
+def _unit_text(label: str) -> str:
+    u = str(label).rsplit("[", 1)[1].rstrip("]").strip() if "[" in str(label) else ""
+    return {"fahrenheit": "°F", "celsius": "°C"}.get(u.lower(), u)
+
+
+def outside_gap_stats(table: pd.DataFrame, value_label: str = "") -> list:
+    """Gap between the outside temperature and the measured value (outside − value) for each
+    site / sensor of an analysis table: [{label, readings, mean_gap, max_gap, max_time, min_gap,
+    min_time, outside_warmer_pct, outside_mean, value_mean, unit}] - [] when there is no outside temperature."""
+    ref = reference_series(table, value_label)
+    if not ref:
+        return []
+    raw = (table.attrs.get("reference") or {}).get("values") or []
+    o = pd.to_numeric(pd.Series(raw, dtype="object"), errors="coerce").astype(float).to_numpy()   # measured only
+    v = pd.to_numeric(table["Value"], errors="coerce").to_numpy(float)
+    t = pd.to_datetime(table["Timestamp"], errors="coerce")
+    out = []
+    for a, b, label, _ in (series_blocks(table) or [(0, len(table), value_label or "Value", "")]):
+        ob, vb, tb = o[a:b], v[a:b], t.iloc[a:b]
+        m = np.isfinite(ob) & np.isfinite(vb)
+        if m.sum() < 2:
+            continue
+        g = ob[m] - vb[m]
+        tm = tb[m].reset_index(drop=True)
+        i_max, i_min = int(np.argmax(g)), int(np.argmin(g))
+        out.append({"label": label.split(" · ")[0], "readings": int(m.sum()),
+                    "mean_gap": round(float(g.mean()), 2), "max_gap": round(float(g[i_max]), 2),
+                    "max_time": str(tm.iloc[i_max])[:16], "min_gap": round(float(g[i_min]), 2),
+                    "min_time": str(tm.iloc[i_min])[:16], "outside_warmer_pct": round(100 * float((g > 0).mean()), 1),
+                    "outside_mean": round(float(ob[m].mean()), 2), "value_mean": round(float(vb[m].mean()), 2),
+                    "correlation": round(float(np.corrcoef(ob[m], vb[m])[0, 1]), 2) if m.sum() >= 24 and np.std(ob[m]) > 0 and np.std(vb[m]) > 0 else None,
+                    "unit": _unit_text(value_label)})
+    return out
+
+
+def gap_note(stats: list) -> str:
+    """One line per site for a chart: "Jensen Beach: outside − value  avg +8.3 °F, max +14.9 °F, min −1.2 °F"."""
+    return "\n".join(f"{x['label']}: outside − value  avg {x['mean_gap']:+.1f} {x['unit']}, "
+                     f"max {x['max_gap']:+.1f}, min {x['min_gap']:+.1f}  ({x['readings']:,} readings with outside temperature)"
+                     for x in stats)
+
+
 def render_chart_png(table: pd.DataFrame, value_label: str, ext_params) -> bytes:
     """Renders the value series with upper/lower bands and state-colored
     points, matching the style used in the manual analysis report. Returns
@@ -146,6 +230,18 @@ def render_chart_png(table: pd.DataFrame, value_label: str, ext_params) -> bytes
         rlabel, rvals, same = ref
         ref_ax = ax if same else ax.twinx()
         ref_ax.plot(xs, rvals, color=REFERENCE_COLOR, linewidth=1.7, label=rlabel, zorder=5)
+        if same:                                             # the gap between outside and the value, pale red
+            vv = pd.to_numeric(t["Value"], errors="coerce").to_numpy(float)
+            ok = np.isfinite(rvals) & np.isfinite(vv)
+            if ok.any():
+                for k, (a, b, _, _) in enumerate(blocks):
+                    ax.fill_between(xs.iloc[a:b] if hasattr(xs, "iloc") else list(xs)[a:b], vv[a:b], rvals[a:b],
+                                    where=ok[a:b], color=REFERENCE_COLOR, alpha=0.10, linewidth=0, zorder=2,
+                                    label="Gap: outside − value" if k == 0 else None)
+            note = gap_note(outside_gap_stats(table, value_label))
+            if note:
+                ax.text(0.995, 0.02, note, transform=ax.transAxes, ha="right", va="bottom", fontsize=7.5,
+                        color="#7a1010", bbox=dict(boxstyle="round,pad=0.35", fc="white", ec="#f3b3b3", alpha=0.92), zorder=6)
         if not same:
             ref_ax.set_ylabel(rlabel, fontsize=10, color=REFERENCE_COLOR)
             ref_ax.tick_params(axis="y", colors=REFERENCE_COLOR)
@@ -438,6 +534,35 @@ def generate_markdown_report(table: pd.DataFrame, summary: dict, ext_params, chg
     lines.append("")
     lines.append("---")
     lines.append("")
+    gaps = outside_gap_stats(table, value_column)
+    if gaps:
+        ref_name = (table.attrs.get("reference") or {}).get("label", "Outside temperature")
+        lines.append(f"## 2b. Outside temperature ({ref_name})")
+        lines.append("")
+        lines.append("Gap = outside temperature − measured value, over the readings that have an outside temperature.")
+        lines.append("")
+        lines.append("| Site / sensor | Readings with outside temp | Outside avg | Value avg | Avg gap | Largest gap (when) | Smallest gap (when) | Outside warmer |")
+        lines.append("|---|---|---|---|---|---|---|---|")
+        for x in gaps:
+            u = x["unit"]
+            lines.append(f"| {x['label']} | {x['readings']:,} | {x['outside_mean']:.1f} {u} | {x['value_mean']:.1f} {u} | "
+                         f"{x['mean_gap']:+.1f} {u} | {x['max_gap']:+.1f} {u} ({x['max_time']}) | "
+                         f"{x['min_gap']:+.1f} {u} ({x['min_time']}) | {x['outside_warmer_pct']:.0f}% of the time |")
+        lines.append("")
+        for x in gaps:
+            r = x.get("correlation")
+            if r is None:
+                continue
+            how = ("hardly follows" if abs(r) < 0.2 else "weakly follows" if abs(r) < 0.4
+                   else "moderately follows" if abs(r) < 0.7 else "closely follows")
+            lines.append(f"- {x['label']}: the value {how} the outside temperature (correlation {r:+.2f})"
+                         + (" - it looks driven by its schedule or setpoint rather than the weather; a hypothesis to check, "
+                            "not a conclusion." if abs(r) < 0.2 else "."))
+        if len(gaps) < len(series_blocks(table) or [0]):
+            lines.append("- Sites without an outside temperature in the file are not included.")
+        lines.append("")
+        lines.append("---")
+        lines.append("")
     lines.append("## 3. Findings")
     lines.append("")
     for f in findings:

@@ -22,7 +22,11 @@ except ImportError:  # pragma: no cover
 ASK_PROMPT = """You answer questions about a building sensor analysis for Titanium Analytics.
 You receive FACTS (JSON) calculated by a deterministic analysis engine: the engine summary,
 the typical daily cycle and abnormalities, and TRENDS (monthly figures, a next-day expected
-range, early warnings and signals).
+range, early warnings and signals). When the file has an outside temperature, FACTS.facts.outside_temperature
+holds its coverage, the gap between outside and the measured value (overall, by hour, day vs night),
+how closely the value follows it, extremes on the hottest and coolest readings, and the outside
+temperature during each abnormality - use it for questions about weather or outside temperature,
+and say plainly when its coverage is too low to conclude anything.
 
 Rules:
 1. Use only numbers, dates and times that appear in FACTS. Never calculate or estimate a new number.
@@ -35,6 +39,12 @@ Rules:
 def _builtin(question: str, facts: dict, note: str) -> dict:
     t = facts.get("trends") or {}
     sig = t.get("signals") or []
+    f = facts.get("facts") or {}
+    if f.get("outside_temperature") and re.search(r"outside|outdoor|weather|ambient|gap", question, re.I):
+        from app.services.report_ai import outside_bullets
+        lines = ["AI answers are not available (" + note + "). What the analysis shows about the outside temperature:"]
+        lines += [f"- {b}" for b in outside_bullets(dict(f, units=facts.get("units", "")))]
+        return {"answer": "\n".join(lines), "source": "built-in", "removed": 0, "note": note}
     lines = ["AI answers are not available (" + note + "). Main signals from the analysis:"]
     lines += [f"- {s['title']}: {s['text']}" for s in sig[:5]] or ["- No trend signals were found."]
     s = facts.get("engine_summary") or {}

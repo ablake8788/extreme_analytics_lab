@@ -50,6 +50,7 @@ Hard rules:
  "changes": ["2-4 bullets"],
  "volatility": ["2-4 bullets"],
  "trends": ["2-5 bullets from FACTS.trends: year-on-year changes, rising up/down swings or daily swing, stuck or missing data, early warnings from the next-day expected range; [] if FACTS.trends is missing or not available"],
+ "outside_temperature": ["3-6 bullets from FACTS.outside_temperature: how much of the period and which sites it covers (say plainly when coverage is low or a site has none), the gap between outside and the measured value (average, largest and smallest with times, by time of day, day vs night), how closely the value follows the outside temperature (correlation, relationship, value_change_per_degree_outside), whether extremes are more common when it is hottest or coolest outside, and the outside temperature during each abnormality (warmer or cooler than usual) - weather as a possible driver is a hypothesis to check, not a conclusion; [] if FACTS.outside_temperature is null"],
  "flags_explanation": "one paragraph: why the engine flagged what it did",
  "recommendations_operations": [{"title": "...", "text": "..."}],
  "recommendations_analytics": [{"title": "...", "text": "..."}],
@@ -59,7 +60,7 @@ Hard rules:
 }"""
 
 KEYS = ["summary_bullets", "normal_behavior", "abnormality_notes", "gap_note", "minor_observations",
-        "changes", "volatility", "trends", "flags_explanation", "recommendations_operations",
+        "changes", "volatility", "trends", "outside_temperature", "flags_explanation", "recommendations_operations",
         "recommendations_analytics", "market_review", "market_note", "limitations"]
 
 
@@ -198,6 +199,43 @@ def verify(content: dict, allowed: set) -> tuple[dict, list]:
 
 
 # ------------------------------------------------------------------ built-in wording
+def outside_bullets(f: dict) -> list:
+    """Plain wording for FACTS.outside_temperature (also the fallback when the AI leaves it empty)."""
+    o = f.get("outside_temperature") or {}
+    if not o:
+        return []
+    u = f.get("units", "")
+    out = [f"Outside temperature ({o['column']}) is known for {o['readings_with_value']:,} of {o['readings_total']:,} readings "
+           f"({o['coverage_pct']}%), from {o['first_reading']} to {o['last_reading']}; it ranged {o['min']}-{o['max']}{u} "
+           f"(average {o['mean']}{u})."]
+    missing = [p["site"] for p in o.get("per_site", []) if not p["readings_with_outside"]]
+    if missing:
+        out.append(f"No outside temperature for {', '.join(missing)}, so nothing can be said about the weather there.")
+    if o.get("gap_mean") is not None:
+        out.append(f"Outside minus measured value: average {o['gap_mean']}{u}, largest {o['gap_max']}{u} at {o['gap_max_time']}, "
+                   f"smallest {o['gap_min']}{u} at {o['gap_min_time']}; outside was warmer {o['outside_warmer_pct']}% of the time.")
+    if o.get("gap_day") is not None and o.get("gap_night") is not None:
+        out.append(f"The gap averages {o['gap_day']}{u} by day and {o['gap_night']}{u} at night"
+                   + (f"; it is largest around hour {o['largest_gap_hour']} and smallest around hour {o['smallest_gap_hour']}."
+                      if o.get("largest_gap_hour") is not None else "."))
+    if o.get("correlation_with_value") is not None:
+        out.append(f"The value follows the outside temperature only {o['relationship']}ly (correlation {o['correlation_with_value']})"
+                   if o["relationship"] in ("weak", "moderate", "strong") else
+                   f"The value hardly follows the outside temperature (correlation {o['correlation_with_value']}): "
+                   "it looks driven by its schedule or setpoint rather than the weather - a hypothesis to check, not a conclusion.")
+        if o["relationship"] in ("weak", "moderate", "strong"):
+            out[-1] += (f", about {o['value_change_per_degree_outside']}{u} per degree outside." if o.get("value_change_per_degree_outside") is not None else ".")
+    if o.get("extreme_pct_when_outside_hottest_quarter") is not None:
+        out.append(f"Extreme readings: {o['extreme_pct_when_outside_hottest_quarter']}% when it was hottest outside "
+                   f"(from {o['hottest_quarter_from']}{u}), {o['extreme_pct_when_outside_coolest_quarter']}% when coolest "
+                   f"(up to {o['coolest_quarter_to']}{u}), against {o['extreme_pct_all']}% overall.")
+    for a in (o.get("abnormalities_with_outside") or [])[:3]:
+        word = "warmer" if a["outside_vs_period_mean"] > 0 else "cooler"
+        out.append(f"During the {a['direction']}-typical period {a['start']} to {a['end']} it averaged {a['outside_mean']}{u} outside, "
+                   f"{abs(a['outside_vs_period_mean'])}{u} {word} than usual.")
+    return out
+
+
 def builtin_text(f: dict) -> dict:
     u = f.get("units", "")
     fl, cyc, ch, vol = f["engine_flags"], f["daily_cycle"], f["changes"], f["volatility"]
@@ -230,6 +268,7 @@ def builtin_text(f: dict) -> dict:
         "volatility": [f"Daily variability of changes stays between {vol['daily_step_std_min']} and {vol['daily_step_std_max']}{u}."]
                       + [f"{d['date']} had {d['reversals_per_100']} reversals per 100 readings." for d in vol["unstable_days"]],
         "trends": [x["text"] for x in (f.get("trends") or {}).get("signals", [])][:5],
+        "outside_temperature": outside_bullets(f),
         "flags_explanation": f"{fl['extreme_in_transition_pct']}% of extreme flags ({fl['extreme_in_transition_hours']} of "
                              f"{fl['extreme_readings']}) fall in schedule transition hours, and {fl['extreme_with_tiny_variability']} "
                              f"came from periods with almost no variability.",

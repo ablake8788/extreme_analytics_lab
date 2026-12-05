@@ -327,6 +327,11 @@ def analysis_chart(table: pd.DataFrame, value_label: str, ext_params) -> bytes:
     _head(fig, 0.02, 0.985, f"Extreme / Persistence Detection ({ext_params.baseline_method}, "
                             f"W={ext_params.window}, Kₑ={ext_params.k_e}, Kₚ={ext_params.k_p}, Nₘ={ext_params.n_m})", 12)
     _legend(fig, handles, loc="upper left", ncol=min(len(handles), 4), anchor=(0.015, 0.935))
+    if ref:                              # the gap between outside and the value, written under the chart
+        from app.services.report_generator import gap_note, outside_gap_stats
+        note = gap_note(outside_gap_stats(table, value_label))
+        if note:
+            return _png(fig, note)
     return _png(fig)
 
 
@@ -336,13 +341,25 @@ def daily_cycle(f, units) -> bytes:
     hrs = hourly["hour"].to_numpy(float); typ = hourly["typical"].to_numpy(float)
     fig = plt.figure(figsize=(10, 3.9), dpi=170)
     ax = _ax3d(fig, (0.0, 0.0, 1.0, 0.9), aspect=(3.6, 0.7, 1.0), elev=18, azim=-70, zoom=1.55)
+    out = f.get("outside_temperature") or {}
+    from app.services.report_generator import same_units
+    oh = pd.DataFrame(out["hourly"]) if out.get("hourly") and same_units(out.get("column", ""), units) else None
     lo, hi = np.nanmin(typ), np.nanmax(typ)
+    if oh is not None:                   # the bars' scale also holds the outside temperature
+        lo, hi = min(lo, oh["typical"].min()), max(hi, oh["typical"].max())
     base = lo - (hi - lo) * 0.35 if hi > lo else lo - 1
     norm = Normalize(lo, hi if hi > lo else lo + 1)
     cmap = ListedColormap(SEQ[2:])
     _bars(ax, hrs, typ - base, [cmap(norm(t)) for t in typ], width=0.7, depth=0.6, bottom=np.full_like(typ, base))
     ax.plot(hrs, np.full_like(hrs, 0.3), typ + (hi - base) * 0.01, color=INK, lw=1.0, marker="o", ms=2.5)
     ax.set_zlim(base, hi + (hi - base) * 0.08)
+    if oh is not None:                   # outside temperature by hour: bright red line behind the bars
+        from app.services.data_loader import REFERENCE_COLOR
+        ax.plot(oh["hour"].to_numpy(float), np.full(len(oh), 0.95), oh["typical"].to_numpy(float),
+                color=REFERENCE_COLOR, lw=1.6, marker="o", ms=2.5)
+        _legend(fig, [Line2D([], [], color=INK, lw=1, marker="o", ms=3, label="Typical (median)"),
+                      Line2D([], [], color=REFERENCE_COLOR, lw=2, marker="o", ms=3, label=f"{out['column']} (median)")],
+                loc="upper right", ncol=2, anchor=(0.985, 0.985))
     ax.set_xticks(range(0, 24, 2)); ax.set_xlabel("Hour of day", fontsize=8, color=INK2, labelpad=6)
     _flat_y(ax)
     ax.set_zlabel(units or "Value", fontsize=8, color=INK2, labelpad=4)
@@ -357,7 +374,14 @@ def period_overview(d: pd.DataFrame, f, units) -> bytes:
     typ = d["Timestamp"].dt.hour.map(prof).to_numpy(float)
     fig = plt.figure(figsize=(10, 4.8), dpi=170)
     ax = _ax3d(fig, (0.0, 0.06, 1.0, 0.84), aspect=(3.6, 0.9, 1.1), zoom=1.5)
-    floor = _zlim(ax, min(np.nanmin(v), np.nanmin(typ)), max(np.nanmax(v), np.nanmax(typ)))
+    from app.services.report_generator import reference_traces, same_units
+    ref, traces = reference_traces(d, x)
+    if traces and not same_units(ref, units):
+        traces = []                      # other units than the value: on the flat chart only
+    zlo, zhi = min(np.nanmin(v), np.nanmin(typ)), max(np.nanmax(v), np.nanmax(typ))
+    for _, _, ys, _ in traces:
+        zlo, zhi = min(zlo, np.nanmin(ys)), max(zhi, np.nanmax(ys))
+    floor = _zlim(ax, zlo, zhi)
     top = ax.get_zlim()[1]
     for a in f["abnormalities"]:
         x0, x1 = mdates.date2num(pd.Timestamp(a["start"])), mdates.date2num(pd.Timestamp(a["end"]))
@@ -376,6 +400,9 @@ def period_overview(d: pd.DataFrame, f, units) -> bytes:
         o = np.argsort(x[m], kind="stable")
         _ribbon(ax, x[m][o], v[m][o], depth=0.15 if len(series) == 1 else 0.1, color=color, floor=floor, y0=y0,
                 lw=0.9, max_gap=gap_days)
+    from app.services.data_loader import REFERENCE_COLOR
+    for name, xs, ys, ls in traces:      # outside temperature, bright red, along the back
+        ax.plot(xs.astype(float), np.full(len(xs), 1.02), ys, color=REFERENCE_COLOR, lw=1.0, ls=ls)
     ax.set_xlim(x.min(), x.max()); ax.set_ylim(-0.1, 1.1); _flat_y(ax)
     _date_axis(ax, x, "%b %d")
     ax.set_zlabel(units or "Value", fontsize=8, color=INK2, labelpad=4)
@@ -383,6 +410,7 @@ def period_overview(d: pd.DataFrame, f, units) -> bytes:
     h = [Line2D([], [], color=c, lw=2.5, label=lab if len(series) > 1 or lab != "Measured" else "Measured")
          for lab, c, _ in series]
     h.append(Line2D([], [], color="#8a96a3", lw=1, ls="--", label="Typical for hour of day"))
+    h += [Line2D([], [], color=REFERENCE_COLOR, lw=2, ls=ls, label=name) for name, _, _, ls in traces]
     if f["abnormalities"]:
         h.append(Patch(color="#f6c88f", label="Abnormality"))
     if f["data_gaps"]:
@@ -468,7 +496,21 @@ def daily_overview(df, gaps, unit=""):
         return _ax3d(fig, (0.0, 0.67 - k * 0.33, 1.0, 0.27), aspect=asp, zoom=1.75)
 
     a1 = panel(0)
-    floor = _zlim(a1, d["min"].min(), d["max"].max())
+    from app.services.data_loader import REFERENCE_COLOR
+    from app.services.report_generator import frame_reference, frame_series as _fs, REF_STYLES, same_units
+    ref = frame_reference(df)
+    outs = []                            # outside temperature: daily mean of each site, bright red
+    if ref and same_units(ref, unit):
+        ser = _fs(df) or [("", None, np.ones(len(df), dtype=bool))]
+        for k, (lab, _, m) in enumerate(ser):
+            od = pd.to_numeric(df[m].set_index("Timestamp")[ref], errors="coerce").resample("D").mean().dropna()
+            if len(od):
+                outs.append((f"{ref} (daily mean)" + (f" - {lab.split(' · ')[0]}" if len(ser) > 1 and lab else ""),
+                             mdates.date2num(od.index.to_pydatetime()), od.to_numpy(float), REF_STYLES[k % len(REF_STYLES)]))
+    zlo, zhi = d["min"].min(), d["max"].max()
+    for _, _, ys, _ in outs:
+        zlo, zhi = min(zlo, ys.min()), max(zhi, ys.max())
+    floor = _zlim(a1, zlo, zhi)
     top = a1.get_zlim()[1]
     for g in gaps.itertuples(index=False):
         if g.hours >= 6:
@@ -490,6 +532,9 @@ def daily_overview(df, gaps, unit=""):
         _ribbon(a1, x, d["mean"], depth=0.25, color=BLUE, floor=floor, max_gap=1.5)
         hs = [Line2D([], [], color=BLUE, lw=2, label="Daily mean" + (f" ({series[0][0]})" if series else "")),
               Patch(color=BAND, label="Daily min – max"), Patch(color=GAP, label="Data gap (6 h or more)")]
+    for name, xs, ys, ls in outs:
+        a1.plot(xs, np.full(len(xs), 1.02), ys, color=REFERENCE_COLOR, lw=1.6, ls=ls)
+        hs.append(Line2D([], [], color=REFERENCE_COLOR, lw=2, ls=ls, label=name))
     a1.set_xlim(x.min() - 0.5, x.max() + 0.5); a1.set_ylim(-0.1, 1.1); _flat_y(a1); _date_axis(a1, x)
     _head(fig, 0.02, 0.995, f"Daily value ({unit})" if unit else "Daily value", 10)
     _legend(fig, hs, loc="upper left", ncol=2 if len(series) > 1 else 3, anchor=(0.015, 0.975))
@@ -563,7 +608,14 @@ def month_detail(s, gaps, title="", unit=""):
     x = _num(s.Timestamp); v = s.Value.to_numpy(float)
     fig = plt.figure(figsize=(14, 5.6))
     ax = _ax3d(fig, (0.0, 0.07, 1.0, 0.8), aspect=(3.8, 0.8, 1.0), zoom=1.65)
-    floor = _zlim(ax, min(np.nanmin(v), np.nanmin(s.LowerLimit)), max(np.nanmax(v), np.nanmax(s.UpperLimit)))
+    from app.services.report_generator import reference_traces, same_units
+    ref, traces = reference_traces(s, x)
+    if traces and not same_units(ref, unit):
+        traces = []
+    zlo, zhi = min(np.nanmin(v), np.nanmin(s.LowerLimit)), max(np.nanmax(v), np.nanmax(s.UpperLimit))
+    for _, _, ys, _ in traces:
+        zlo, zhi = min(zlo, np.nanmin(ys)), max(zhi, np.nanmax(ys))
+    floor = _zlim(ax, zlo, zhi)
     top = ax.get_zlim()[1]
     for g in gaps.itertuples(index=False):
         if s.Timestamp.min() <= pd.Timestamp(g.to) and pd.Timestamp(g.frm) <= s.Timestamp.max():
@@ -592,6 +644,9 @@ def month_detail(s, gaps, title="", unit=""):
     pos = {i: k for k, i in enumerate(s.index)}
     ax.scatter(_num(up.Timestamp), lane_of[[pos[i] for i in up.index]], up.Value, s=10, color=ORANGE, edgecolor="white", linewidth=0.2, depthshade=False)
     ax.scatter(_num(lo.Timestamp), lane_of[[pos[i] for i in lo.index]], lo.Value, s=10, color=BLUE, edgecolor="white", linewidth=0.2, depthshade=False)
+    from app.services.data_loader import REFERENCE_COLOR
+    for name, xs, ys, ls in traces:      # outside temperature, bright red, along the back
+        ax.plot(xs.astype(float), np.full(len(xs), 1.02), ys, color=REFERENCE_COLOR, lw=1.1, ls=ls)
     ax.set_xlim(x.min(), x.max()); ax.set_ylim(-0.1, 1.1); _flat_y(ax)
     ax.xaxis.set_major_locator(mdates.DayLocator(interval=3 if (s.Timestamp.max() - s.Timestamp.min()).days > 10 else 1))
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
@@ -604,6 +659,7 @@ def month_detail(s, gaps, title="", unit=""):
     h += [
          Line2D([], [], marker="o", ls="", color=ORANGE, label=f"Upper extreme ({len(up)})"),
          Line2D([], [], marker="o", ls="", color=BLUE, label=f"Lower extreme ({len(lo)})")]
+    h += [Line2D([], [], color=REFERENCE_COLOR, lw=2, ls=ls, label=name) for name, _, _, ls in traces]
     if cs.any():
         h.append(Patch(color=ORANGE, alpha=0.75, label="Confirmed shift"))
     _legend(fig, h, loc="upper left", ncol=3 if len(series) > 1 else 5, anchor=(0.015, 0.93))

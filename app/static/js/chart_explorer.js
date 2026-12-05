@@ -427,7 +427,11 @@
       if (num(r.MovingAverage) !== null) rows.push(`Moving avg: ${fmtNum(num(r.MovingAverage))}`);
       if (num(r.UpperLimit) !== null) rows.push(`Limits: ${fmtNum(num(r.LowerLimit))} to ${fmtNum(num(r.UpperLimit))}`);
       if (num(r.ZScore) !== null) rows.push(`Z-score: ${fmtNum(num(r.ZScore))}`);
-      if (S.ref && num(r[S.ref]) !== null) rows.push(`<span style="color:${COLORS.outside}">&#x25A0;</span> Outside temp: <b>${fmtNum(num(r[S.ref]))}</b>`);
+      if (S.ref && num(r[S.ref]) !== null) {
+        const o = num(r[S.ref]), v = num(r.Value);
+        rows.push(`<span style="color:${COLORS.outside}">&#x25A0;</span> Outside temp: <b>${fmtNum(o)}</b>`
+          + (v !== null ? ` <span style="opacity:.8">(gap outside − value ${o - v >= 0 ? '+' : ''}${fmtNum(o - v)})</span>` : ''));
+      }
       if (r.State) rows.push(`State: <b style="color:${STATE_COLORS[r.State] || '#9fd0ff'}">${r.State}</b>`);
       rows.push(`<span style="opacity:.7">Row ${(pageStart() + i + 1).toLocaleString()} of ${S.rows.length.toLocaleString()}</span>`);
       tip.innerHTML = rows.join('<br>');
@@ -574,7 +578,7 @@
       }
       if (S.show.ma) line(g, data, 'MovingAverage', COLORS.ma, 1.4, [], x, y);
       if (S.show.value) line(g, data, 'Value', S.color || COLORS.value, px < 1 ? 1 : 1.6, [], x, y);
-      if (S.ref && S.show.outside) refLine(g, data, x, y, px);
+      if (S.ref && S.show.outside) { gapFill(g, data, x, y); refLine(g, data, x, y, px); }
 
       // extreme markers
       if (S.show.extremes) {
@@ -626,6 +630,26 @@
           g.strokeStyle = k.color; g.lineWidth = 1; g.stroke();
         }));
       }
+    }
+
+    // the gap between the outside temperature and the value, pale red, where both are known
+    function gapFill(g, data, x, y) {
+      g.fillStyle = 'rgba(255, 26, 26, 0.10)';
+      let seg = [];
+      const flush = () => {
+        if (seg.length > 1) {
+          g.beginPath();
+          seg.forEach(([i, o], k) => (k ? g.lineTo(x(i), y(o)) : g.moveTo(x(i), y(o))));
+          for (let k = seg.length - 1; k >= 0; k--) g.lineTo(x(seg[k][0]), y(seg[k][2]));
+          g.closePath(); g.fill();
+        }
+        seg = [];
+      };
+      data.forEach((r, i) => {
+        const o = num(r[S.ref]), v = num(r.Value);
+        if (o === null || v === null) flush(); else seg.push([i, o, v]);
+      });
+      flush();
     }
 
     // outside temperature: bright red, bridging a few missing readings so it reads as a line

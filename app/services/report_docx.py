@@ -183,6 +183,17 @@ def _chart_daily(f, units) -> bytes:
     hourly = pd.DataFrame(f["daily_cycle"]["hourly"])
     fig, ax = plt.subplots(figsize=(10, 2.8), dpi=170)
     ax.plot(hourly["hour"], hourly["typical"], color="#2f6fed", lw=1.6, marker="o", ms=3, label="Typical (median)")
+    out = f.get("outside_temperature") or {}
+    if out.get("hourly"):                                # outside temperature by hour, bright red
+        from app.services.data_loader import REFERENCE_COLOR
+        from app.services.report_generator import same_units
+        oh = pd.DataFrame(out["hourly"])
+        oax = ax if same_units(out["column"], units) else ax.twinx()
+        oax.plot(oh["hour"], oh["typical"], color=REFERENCE_COLOR, lw=1.6, marker="o", ms=3,
+                 label=f"{out['column']} (median)")
+        if oax is not ax:
+            h1, l1 = ax.get_legend_handles_labels(); h2, l2 = oax.get_legend_handles_labels()
+            ax.legend(h1 + h2, l1 + l2, fontsize=7, frameon=False, loc="best")
     ax.set_xticks(range(0, 24, 2)); ax.set_xlabel("Hour of day"); ax.set_ylabel(units or "Value")
     for s in ("top", "right"): ax.spines[s].set_visible(False)
     ax.grid(axis="y", color="#e6eaee", lw=0.6); ax.legend(fontsize=7, frameon=False, loc="best")
@@ -206,8 +217,16 @@ def _chart_overview(d: pd.DataFrame, f, units) -> bytes:
     for k, s in d.groupby(seg):
         ax.plot(s["Timestamp"], s["Value"], color="#2f6fed", lw=0.8, label="Measured" if k == 0 else None)
     ax.plot(d["Timestamp"], d["Timestamp"].dt.hour.map(prof), color="#8a96a3", lw=0.7, ls="--", label="Typical for hour of day")
+    from app.services.data_loader import REFERENCE_COLOR
+    from app.services.report_generator import reference_traces, same_units
+    ref, traces = reference_traces(d, d["Timestamp"].to_numpy())
+    oax = ax if not traces or same_units(ref, units) else ax.twinx()
+    for name, xs, ys, ls in traces:                      # outside temperature, bright red
+        oax.plot(xs, ys, color=REFERENCE_COLOR, lw=1.0, ls=ls, label=name)
     from matplotlib.patches import Patch
     handles, labels = ax.get_legend_handles_labels()
+    if oax is not ax:
+        h2, l2 = oax.get_legend_handles_labels(); handles += h2; labels += l2
     if f["abnormalities"]:
         handles.append(Patch(color="#fdf1de")); labels.append("Abnormality")
     if f["data_gaps"]:
@@ -285,6 +304,34 @@ def _trends_section(B, f: dict, c: dict, u: str) -> None:
         B.p(f"Compared with the same weekday and time over the previous 4 weeks, {st['flag_pct']}% of readings stand out, "
             f"against {st['engine_extreme_pct']}% flagged Extreme by the analysis with the selected baseline method.",
             size=9.5)
+
+
+def _outside_section(B, f, c, u):
+    """5b. Outside temperature: the figures and the AI (or built-in) reading of them."""
+    o = f.get("outside_temperature") or {}
+    if not o:
+        return
+    B.h1("5b. Outside temperature")
+    rows = [["Readings with outside temperature", f"{o['readings_with_value']:,} of {o['readings_total']:,} ({o['coverage_pct']}%)"],
+            ["Covered", f"{o['first_reading']} to {o['last_reading']}"],
+            ["Outside temperature", f"{o['min']}-{o['max']}{u}, average {o['mean']}{u}"]]
+    if o.get("gap_mean") is not None:
+        rows += [["Gap (outside - value)", f"average {o['gap_mean']}{u}; largest {o['gap_max']}{u} ({o['gap_max_time']}); "
+                                           f"smallest {o['gap_min']}{u} ({o['gap_min_time']})"],
+                 ["Outside warmer than the value", f"{o['outside_warmer_pct']}% of the time"]]
+    if o.get("gap_day") is not None:
+        rows.append(["Gap by day / night", f"{o['gap_day']}{u} / {o['gap_night']}{u}"])
+    if o.get("correlation_with_value") is not None:
+        rows.append(["Value follows outside", f"{o['relationship']} (correlation {o['correlation_with_value']})"
+                     + (f", {o['value_change_per_degree_outside']}{u} per degree" if o.get("value_change_per_degree_outside") is not None else "")])
+    if o.get("extreme_pct_all") is not None:
+        rows.append(["Extreme readings", f"{o['extreme_pct_when_outside_hottest_quarter']}% when hottest outside, "
+                                         f"{o['extreme_pct_when_outside_coolest_quarter']}% when coolest, {o['extreme_pct_all']}% overall"])
+    for p in o.get("per_site", []):
+        rows.append([f"Coverage: {p['site']}", f"{p['readings_with_outside']:,} of {p['readings']:,} readings ({p['coverage_pct']}%)"])
+    B.kv(rows)
+    for b in (c.get("outside_temperature") or []):
+        B.bullet(b)
 
 
 # ------------------------------------------------------------------ report
@@ -375,6 +422,7 @@ def build_report(df_prepared: pd.DataFrame, f: dict, text, reference_name: str |
         B.bullet(b)
 
     _trends_section(B, f, c, u)
+    _outside_section(B, f, c, u)
 
     # 5
     B.h1("6. Why the engine flagged what it did")

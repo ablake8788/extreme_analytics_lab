@@ -531,6 +531,83 @@ def test_outside_temperature_goes_with_the_readings_and_onto_the_charts(tmp_path
         label, line, same = rg.reference_series(res.table, col)
         assert same and len(line) == len(res.table) and not any(map(lambda x: x != x, line[1:-1]))   # gaps bridged
         assert rg.render_chart_png(res.table, col, E.ExtremeParams())[:4] == b"\x89PNG"
+    rep = c.post("/api/report", json={"token": up["token"], "sheet": (up.get("sheets") or [""])[0], "value_column": col}).get_json()
+    assert "## 2b. Outside temperature" in rep["markdown"] and "Avg gap" in rep["markdown"]
     rows = [{"Timestamp": r["Timestamp"], "Value": r["Value"], "State": r.get("State"), "Outside": r[ref]} for r in d["rows"]]
     r = c.post("/api/chart3d", json={"rows": rows, "title": "t", "outside_label": ref})
     assert r.status_code == 200 and r.data[:4] == b"\x89PNG"
+
+
+def test_outside_temperature_in_the_ai_and_excel_report_charts():
+    """Results file rows (as the app saves them) with an outside temperature column: every report
+    chart that draws readings over time also draws it (2D and 3D), and the facts carry it."""
+    import numpy as np
+    import pandas as pd
+    from app.services import charts3d, report_docx, report_xlsx, report_xlsx_charts as xc
+    from app.services.report_generator import frame_reference, reference_traces
+    from app.services.results_facts import compute_facts, prepare
+    ts = pd.date_range("2026-05-25 06:00", periods=96 * 4, freq="15min")
+    raw = pd.DataFrame({"Timestamp": ts, "Value": 74 + 3 * np.sin(np.arange(len(ts)) / 15),
+                        "Site": ["La-Z-Boy Jensen Beach"] * len(ts), "SensorID": [JENSEN] * len(ts),
+                        "Outside Temperature [Fahrenheit]": [82.0 + (i % 9) if i % 6 else None for i in range(len(ts))],
+                        "UpperLimit": 78.0, "LowerLimit": 70.0, "MovingAverage": 74.0, "State": "Normal",
+                        "ExtremeFlag": False, "ConfirmedShiftFlag": False, "ExtremeDirection": "none"})
+    assert frame_reference(raw) == "Outside Temperature [Fahrenheit]"
+    ref, traces = reference_traces(raw, raw["Timestamp"].to_numpy())
+    assert len(traces) == 1 and np.isfinite(traces[0][2][1:-1]).all()
+    f = compute_facts(raw, location="Test", units="Fahrenheit")
+    out = f["outside_temperature"]
+    assert out["column"] == ref and len(out["hourly"]) == 24 and out["readings_with_value"] == len(ts) - len(ts) // 6
+    assert out["gap_mean"] > 0 and out["outside_warmer_pct"] == 100
+    d, dn = prepare(raw), report_xlsx.normalize(raw)
+    gaps = report_xlsx.find_gaps(dn, 15.0)
+    was = charts3d.enabled
+    try:
+        for on in (True, False):
+            charts3d.enabled = (lambda: True) if on else (lambda: False)
+            for png in (report_docx._chart_daily(f, "Fahrenheit"), report_docx._chart_overview(d, f, "Fahrenheit"),
+                        xc.daily_overview(dn, gaps, unit="Fahrenheit"), xc.month_detail(dn, gaps, title="May", unit="Fahrenheit")):
+                assert png[:4] == b"\x89PNG"
+    finally:
+        charts3d.enabled = was
+
+
+
+def test_outside_temperature_stays_aligned_when_readings_are_removed():
+    """Max time gap removes readings from the table: the outside temperature must still line up."""
+    import pandas as pd
+    from app.routes.api import _attach_reference
+    from app.services import data_loader as dl2
+    import numpy as np
+
+    class R:
+        pass
+    res = R()
+    res.table = pd.DataFrame({"Timestamp": pd.date_range("2026-05-25", periods=4, freq="15min"), "Value": [70.0, 71, 72, 73]})
+    res.keep = np.array([True, False, True, True, True])
+    token = dl2._LAST_EXTRAS.set({"Outside Temperature [Fahrenheit]": [80.0, 99.0, 81.0, 82.0, 83.0]})
+    try:
+        _attach_reference(res, 5)
+    finally:
+        dl2._LAST_EXTRAS.reset(token)
+    assert res.table.attrs["reference"]["values"] == [80.0, 81.0, 82.0, 83.0]
+
+
+def test_ai_report_reads_the_outside_temperature():
+    """Built-in wording (no API key) and the AI prompt both cover the outside temperature."""
+    import numpy as np
+    import pandas as pd
+    from app.services import report_ai
+    from app.services.results_facts import compute_facts
+    ts = pd.date_range("2026-05-25 06:00", periods=96 * 3, freq="15min")
+    raw = pd.DataFrame({"Timestamp": ts, "Value": 74 + 3 * np.sin(np.arange(len(ts)) / 15),
+                        "Site": "La-Z-Boy Jensen Beach", "Outside Temperature [Fahrenheit]": 82.0 + (np.arange(len(ts)) % 9),
+                        "ExtremeFlag": np.arange(len(ts)) % 7 == 0, "Day/Night": "Day"})
+    f = compute_facts(raw, location="Test", units="°F")
+    o = f["outside_temperature"]
+    assert o["relationship"] and o["gap_mean"] > 0 and o["extreme_pct_all"] is not None
+    t = report_ai.write_report_text(f, "")
+    assert t.source == "built-in" and any("Outside minus measured value" in b for b in t.content["outside_temperature"])
+    assert "outside_temperature" in report_ai.KEYS and "FACTS.outside_temperature" in report_ai.SYSTEM_PROMPT
+    f2 = dict(f, outside_temperature=None)
+    assert report_ai.write_report_text(f2, "").content["outside_temperature"] == []

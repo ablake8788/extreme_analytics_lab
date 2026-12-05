@@ -80,6 +80,19 @@ def daily_overview(df,gaps,path=None,unit=''):
     fig,(a1,a2,a3)=plt.subplots(3,1,figsize=(13,8.2),sharex=True,gridspec_kw={'height_ratios':[1.4,1,1]})
     a1.fill_between(d.index,d['min'],d['max'],color=BAND,linewidth=0,label='Daily min – max')
     a1.plot(d.index,d['mean'],color=BLUE,lw=1.6,label='Daily mean')
+    from app.services.data_loader import REFERENCE_COLOR
+    from app.services.report_generator import frame_reference, frame_series, REF_STYLES, same_units
+    ref=frame_reference(df)
+    if ref:                                   # outside temperature: daily mean of each site, bright red
+        oa=a1 if same_units(ref,unit) else a1.twinx()
+        ser=frame_series(df) or [('',None,np.ones(len(df),dtype=bool))]
+        for k,(lab,_,m) in enumerate(ser):
+            od=pd.to_numeric(df[m].set_index('Timestamp')[ref],errors='coerce').resample('D').mean().dropna()
+            if len(od)>=1:
+                oa.plot(od.index,od.values,color=REFERENCE_COLOR,lw=1.6,ls=REF_STYLES[k%len(REF_STYLES)],
+                        label=f"{ref} (daily mean)"+(f" - {lab.split(' · ')[0]}" if len(ser)>1 and lab else ''))
+        if oa is not a1:
+            h1,l1=a1.get_legend_handles_labels(); h2,l2=oa.get_legend_handles_labels(); a1.legend(h1+h2,l1+l2,loc='upper left',ncol=3,fontsize=8)
     for g in gaps.itertuples(index=False):
         if g.hours>=6: a1.axvspan(g.frm,g.to,color='#fbe3d6',lw=0)
     a1.set_title(f'Daily value ({unit})'); a1.legend(loc='upper left',ncol=3,fontsize=8)
@@ -127,6 +140,12 @@ def month_detail(s,gaps,path=None,title='',unit=''):
     t=s.Timestamp
     ax.fill_between(t,s.LowerLimit,s.UpperLimit,color=BAND,lw=0,label='Normal range (MA ± 2σ)',step=None)
     ax.plot(t,s.Value,color='#5f6b77',lw=0.8,label='Value')
+    from app.services.data_loader import REFERENCE_COLOR
+    from app.services.report_generator import reference_traces, same_units
+    ref,traces=reference_traces(s,t.to_numpy())
+    oax=ax if not traces or same_units(ref,unit) else ax.twinx()
+    for name,xs,ys,ls in traces:              # outside temperature, bright red
+        oax.plot(xs,ys,color=REFERENCE_COLOR,lw=1.2,ls=ls,label=name)
     up=s[s.ExtremeDirection=='upper']; lo=s[s.ExtremeDirection=='lower']
     ax.scatter(up.Timestamp,up.Value,s=9,color=ORANGE,zorder=3,label=f'Upper extreme ({len(up)})',edgecolors=SURF,linewidths=0.3)
     ax.scatter(lo.Timestamp,lo.Value,s=9,color=BLUE,zorder=3,label=f'Lower extreme ({len(lo)})',edgecolors=SURF,linewidths=0.3)
@@ -138,5 +157,8 @@ def month_detail(s,gaps,path=None,title='',unit=''):
         if t.min()<=pd.Timestamp(g.to) and pd.Timestamp(g.frm)<=t.max(): ax.axvspan(g.frm,g.to,color='#fbe3d6',lw=0)
     ax.set_title(title); ax.set_ylabel(unit); ax.margins(x=0.005)
     ax.xaxis.set_major_locator(mdates.DayLocator(interval=2 if (t.max()-t.min()).days>10 else 1)); ax.xaxis.set_major_formatter(mdates.DateFormatter('%b %d'))
-    ax.legend(loc='upper center',bbox_to_anchor=(0.5,-0.12),ncol=5,fontsize=8)
+    hh,ll=ax.get_legend_handles_labels()
+    if oax is not ax:
+        h2,l2=oax.get_legend_handles_labels(); hh+=h2; ll+=l2
+    ax.legend(hh,ll,loc='upper center',bbox_to_anchor=(0.5,-0.12),ncol=5,fontsize=8)
     fig.tight_layout(); return _fin(fig,path,'Pale orange background = data gap. Orange strip at the bottom = readings in a Confirmed/Materialized Shift.')

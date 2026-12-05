@@ -43,8 +43,14 @@ def _attach_reference(res, n):
     from app.services import data_loader as _dl
     ex = _dl.last_extras() or {}
     ref = next((c for c in ex if _dl.is_reference_name(c) and len(ex[c]) == n), None)
-    if ref and len(res.table) == n and any(v is not None for v in ex[ref]):
-        res.table.attrs["reference"] = {"label": ref, "values": list(ex[ref])}
+    if not ref:
+        return
+    vals = list(ex[ref])
+    keep = getattr(res, "keep", None)
+    if len(res.table) != n and keep is not None and len(keep) == n and int(np.sum(keep)) == len(res.table):
+        vals = [v for v, k in zip(vals, keep) if k]          # readings removed by Max time gap are not in the table
+    if len(vals) == len(res.table) and any(v is not None for v in vals):
+        res.table.attrs["reference"] = {"label": ref, "values": vals}
 
 
 def _attach_series(res, n, groups):
@@ -682,6 +688,15 @@ def evaluation_report():
 
 
 # === Trends, forecast and questions (panel under Due diligence) =============
+def _with_outside(table: pd.DataFrame) -> pd.DataFrame:
+    """The analysis table with the file's outside temperature as a column (for the facts the AI reads)."""
+    t = table.loc[:, ~table.columns.duplicated()].copy()      # the engine table repeats a flag column
+    ref = table.attrs.get("reference") or {}
+    if ref and len(ref.get("values") or []) == len(t):
+        t[ref["label"]] = pd.to_numeric(pd.Series(ref["values"], index=t.index, dtype="object"), errors="coerce")
+    return t
+
+
 def _analysis_for_insights(data: dict):
     timestamps, values, ext_params, chg_params, weights, filename = _load_series_and_params(data)
     result = run_analysis(timestamps, values, ext_params, chg_params, weights, gap_times=_gap_times())
@@ -820,7 +835,7 @@ def ask_question():
              "settings": {"baseline_method": ext_params.baseline_method, "window": ext_params.window, "k_e": ext_params.k_e},
              "engine_summary": _json_safe(result.summary)}
     try:
-        f = compute_facts(result.table, location=location, units=units, source_name=filename)
+        f = compute_facts(_with_outside(result.table), location=location, units=units, source_name=filename)
         facts["facts"] = {k: f[k] for k in f if k not in ("source_name",)}
     except Exception:  # noqa: BLE001 - the trends below still answer most questions
         pass

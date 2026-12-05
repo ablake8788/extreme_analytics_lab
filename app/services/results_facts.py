@@ -87,6 +87,69 @@ def prepare(df: pd.DataFrame) -> pd.DataFrame:
     return d
 
 
+# ---------------------------------------------------------------- outside temperature
+def _outside_facts(d: pd.DataFrame, v: pd.Series, abnormalities: list) -> dict | None:
+    """What the results say about the outside temperature beside the analysed value: coverage,
+    the gap (outside - value), how closely the value follows it, extremes on hot and cool
+    readings, and the outside temperature during each abnormality. Numbers only - the AI and
+    the built-in wording interpret them. None when the results have no outside temperature."""
+    from app.services.report_generator import frame_reference, frame_series
+    ref = frame_reference(d)
+    if not ref:
+        return None
+    o = pd.to_numeric(d[ref], errors="coerce")
+    oh = o.groupby(d["Timestamp"].dt.hour).median()
+    out = {"column": ref, "readings_with_value": int(o.notna().sum()), "readings_total": int(len(d)),
+           "coverage_pct": _r(100 * o.notna().mean(), 1),
+           "first_reading": _ts(d["Timestamp"][o.first_valid_index()]), "last_reading": _ts(d["Timestamp"][o.last_valid_index()]),
+           "min": _r(o.min()), "max": _r(o.max()), "mean": _r(o.mean()),
+           "hourly": [{"hour": int(h), "typical": _r(x)} for h, x in oh.items() if pd.notna(x)]}
+    both = pd.DataFrame({"v": v, "o": o}).dropna()
+    out["value_mean_same_readings"] = _r(both["v"].mean()) if len(both) else None
+    out["correlation_with_value"] = _r(both["v"].corr(both["o"]), 2) if len(both) >= 24 else None
+    r = out["correlation_with_value"]
+    out["relationship"] = (None if r is None else "none or very weak" if abs(r) < 0.2 else "weak" if abs(r) < 0.4
+                           else "moderate" if abs(r) < 0.7 else "strong") 
+    if len(both) >= 48 and both["o"].std() > 0.5:
+        out["value_change_per_degree_outside"] = _r(float(np.polyfit(both["o"], both["v"], 1)[0]), 3)
+    if len(both) >= 2:                         # the gap between outside and the measured value (outside - value)
+        gap = both["o"] - both["v"]
+        out.update({"gap_mean": _r(gap.mean()), "gap_max": _r(gap.max()), "gap_min": _r(gap.min()),
+                    "gap_max_time": _ts(d["Timestamp"][gap.idxmax()]), "gap_min_time": _ts(d["Timestamp"][gap.idxmin()]),
+                    "outside_warmer_pct": _r(100 * (gap > 0).mean(), 1)})
+        hours = d.loc[both.index, "Timestamp"].dt.hour
+        hg = gap.groupby(hours).mean()
+        out["gap_by_hour"] = [{"hour": int(h), "gap": _r(x)} for h, x in hg.items()]
+        if len(hg) >= 6:
+            out["largest_gap_hour"], out["smallest_gap_hour"] = int(hg.idxmax()), int(hg.idxmin())
+        if "Day/Night" in d:
+            dn = gap.groupby(d.loc[both.index, "Day/Night"]).mean()
+            out["gap_day"], out["gap_night"] = _r(dn.get("Day")), _r(dn.get("Night"))
+    if "ExtremeFlag" in d and len(both) >= 40:  # are extremes more common when it is hot or cool outside?
+        ex = d.loc[both.index, "ExtremeFlag"].astype(bool)
+        hi, lo = both["o"].quantile(0.75), both["o"].quantile(0.25)
+        out["extreme_pct_all"] = _r(100 * ex.mean(), 1)
+        out["extreme_pct_when_outside_hottest_quarter"] = _r(100 * ex[both["o"] >= hi].mean(), 1)
+        out["extreme_pct_when_outside_coolest_quarter"] = _r(100 * ex[both["o"] <= lo].mean(), 1)
+        out["hottest_quarter_from"], out["coolest_quarter_to"] = _r(hi), _r(lo)
+    per = []
+    for label, _, m in (frame_series(d) or []):
+        n = int(o[m].notna().sum())
+        per.append({"site": label.split(" · ")[0], "readings": int(m.sum()), "readings_with_outside": n,
+                    "coverage_pct": _r(100 * n / max(int(m.sum()), 1), 1)})
+    if per:
+        out["per_site"] = per
+    during = []
+    for a in abnormalities or []:
+        w = (d["Timestamp"] >= pd.Timestamp(a["start"])) & (d["Timestamp"] <= pd.Timestamp(a["end"]))
+        ow = o[w].dropna()
+        if len(ow):
+            during.append({"start": a["start"], "end": a["end"], "direction": a["direction"],
+                           "outside_mean": _r(ow.mean()), "outside_vs_period_mean": _r(ow.mean() - o.mean())})
+    out["abnormalities_with_outside"] = during
+    return out
+
+
 # ---------------------------------------------------------------- main
 def compute_facts(df: pd.DataFrame, location: str = "", units: str = "", source_name: str = "") -> dict:
     d = prepare(df)
@@ -273,6 +336,11 @@ def compute_facts(df: pd.DataFrame, location: str = "", units: str = "", source_
         volatility["night_step_std"] = _r(dn.get("Night"))
 
     dn_counts = {k: int(n) for k, n in d["Day/Night"].value_counts().items()} if "Day/Night" in d else {}
+    outside = None
+    try:                                       # the file's outside temperature, when the results carry it
+        outside = _outside_facts(d, v, abnormalities)
+    except Exception:  # noqa: BLE001 - an extra; the report is built without it
+        outside = None
     return {
         "location": location or "Sensor", "units": u, "source_name": source_name,
         "period_start": _ts(t.iloc[0]), "period_end": _ts(t.iloc[-1]),
@@ -285,6 +353,7 @@ def compute_facts(df: pd.DataFrame, location: str = "", units: str = "", source_
                         "daily_swing_min": _r(amp_full.min()), "daily_swing_max": _r(amp_full.max()),
                         "transition_hours": transition_hours},
         "deviation_threshold": _r(threshold),
+        "outside_temperature": outside,
         "data_gaps": gaps, "abnormalities": abnormalities, "minor_observations": minor[:8],
         "engine_flags": flags, "window_comparison": comparison,
         "changes": changes, "volatility": volatility,
