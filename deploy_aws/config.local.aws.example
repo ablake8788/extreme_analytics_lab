@@ -1,0 +1,53 @@
+; config.local.ini for the AWS server - PRIVATE. Lives ONLY on the server:
+;   /opt/extreme_analytics_lab/config.local.ini   (owner tal, chmod 600 - aws_deploy.sh sets this)
+; Make it on the server:  sudo nano /opt/extreme_analytics_lab/config.local.ini
+; (or fill a copy on the PC and send it with:  .\4_deploy_to_aws.ps1 ... -UploadConfig <file>)
+; Never commit it, never put it in the package. Replace every <...> value.
+; After a change:  sudo systemctl restart extreme-analytics
+
+[app]
+mode = server
+
+[server]
+; the login password for the web app
+password = <a strong password>
+; random key - make one on the server:  python3 -c "import secrets; print(secrets.token_hex(32))"
+secret_key = <64 random hex characters>
+; leave EMPTY while testing on http://<server IP> (cookies need https when a domain is set);
+; set it once HTTPS works:  domain = app.titaniumanalyses.com
+domain =
+upload_max_age_hours = 24
+session_hours = 12
+
+[openai]
+api_key = <your OpenAI API key>
+
+[reports]
+; Linux paths (relative = inside /opt/extreme_analytics_lab)
+output_folder = results
+
+; ------------------------------------------- Report history: Amazon RDS for SQL Server
+; Linux cannot use Windows sign-in: auth must be sql.
+; server = the RDS "Endpoint" from the AWS console, then a comma and the port.
+[history]
+enabled = true
+server = <your-db>.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com,1433
+database = PBI_Projects
+auth = sql
+username = tal_app
+password = <the tal_app password>
+driver = ODBC Driver 18 for SQL Server
+encrypt = true
+trust_server_certificate = true
+
+[email]
+enabled = true
+smtp_server = <smtp server>
+smtp_port = 587
+smtp_user = <sign-in address>
+smtp_password = <smtp password>
+from_email = <same as smtp_user>
+to_email = <address>, <address>
+cc_email =
+allow_typed_recipients = false
+allowed_domains =

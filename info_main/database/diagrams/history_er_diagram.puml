@@ -1,0 +1,282 @@
+@startuml history_er_diagram
+' ============================================================================
+'  Report history database - Extreme & Change Analytics Lab
+'  SQL Server, database PBI_Projects, schemas ta (typed) and stg (staging)
+'  Source: database\tables\titanium_analytics_history.sql (Version 1.1)
+'  Render: java -jar plantuml.jar history_er_diagram.puml   (built-in layout, no Graphviz needed)
+'          or paste into https://www.plantuml.com/plantuml or a PlantUML plugin
+' ============================================================================
+!pragma layout smetana
+skinparam linetype ortho
+skinparam shadowing false
+skinparam defaultFontName Arial
+skinparam roundcorner 6
+skinparam ArrowColor #3d4a57
+skinparam class {
+  BorderColor #b8c2cc
+  BackgroundColor #ffffff
+  HeaderBackgroundColor #eef2f6
+}
+skinparam package {
+  BorderColor #9aa6b2
+  FontColor #33414e
+}
+hide circle
+hide methods
+hide stereotypes
+
+title Report history database - Extreme & Change Analytics Lab\n<size:12>PBI_Projects  |  ta = typed history  |  stg = staging (text)  |  v1.1</size>
+
+!define PK(x) <b><color:#c62828>PK</color> x</b>
+!define FK(x) <color:#2f6fed>FK</color> x
+!define PKFK(x) <b><color:#c62828>PK</color> <color:#2f6fed>FK</color> x</b>
+!define UQ(x) <color:#1b8a5a>UQ</color> x
+
+package "Reference" #F3F7FF {
+  entity "ta.Site" as Site #DDE8FF {
+    PK(SiteId) : int
+    --
+    UQ(SiteName) : nvarchar(100)
+    Timezone : varchar(64)
+    Notes : nvarchar(500)
+    CreatedAtUtc : datetime2
+  }
+  entity "ta.Sensor" as Sensor #DDE8FF {
+    PK(SensorId) : int
+    --
+    FK(SiteId) : int
+    EquipmentName : nvarchar(100)
+    UQ(ChannelName) : nvarchar(150)  (per site)
+    Measurement : nvarchar(50)
+    UnitName : nvarchar(30)
+    UnitSymbol : nvarchar(10)
+    IsActive : bit
+    CreatedAtUtc : datetime2
+  }
+}
+
+package "ETL - raw sensor file" #F2FAF5 {
+  entity "ta.SourceFile" as SourceFile #D8F0E3 {
+    PK(SourceFileId) : int
+    --
+    FK(SensorId) : int
+    FileName : nvarchar(260)
+    FileExtension : varchar(10)
+    SheetName : nvarchar(128)
+    FileSizeBytes : bigint
+    UQ(FileSha256) : binary(32)  (+ SensorId)
+    FileContent : varbinary(max)
+    SourceType : varchar(10)  Upload | Live
+    SourceRef : nvarchar(max)  JSON
+    HeaderJson : nvarchar(max)  JSON
+    ReadingCount : int
+    FirstReadingUtc : datetime2
+    LastReadingUtc : datetime2
+    LoadStatus : varchar(20)  Staged | Loaded | Failed
+    LoadMessage : nvarchar(1000)
+    LoadedAtUtc : datetime2
+    LoadedBy : nvarchar(128)
+  }
+  entity "stg.RawReading" as stgRaw #E6E9ED {
+    PK(SourceFileId) : int
+    PK(SourceRowNumber) : int
+    --
+    DateText : nvarchar(30)
+    TimeText : nvarchar(20)
+    TimezoneText : nvarchar(64)
+    EpochText : nvarchar(20)
+    DayNightText : nvarchar(10)
+    ValueText : nvarchar(40)
+    StagedAtUtc : datetime2
+  }
+  entity "ta.RawReading" as RawReading #D8F0E3 {
+    PKFK(SourceFileId) : int
+    PK(SourceRowNumber) : int
+    --
+    FK(SensorId) : int
+    UQ(RawReadingId) : bigint identity
+    EpochSeconds : bigint
+    TimestampUtc : datetime2
+    LocalDate : date
+    LocalTime : time
+    LocalTimestamp : datetime2
+    Timezone : varchar(64)
+    DayNight : varchar(10)  Day | Night
+    Value : decimal(12,4)
+  }
+}
+
+package "ELT - analysis runs and extreme / change results" #FFF8EC {
+  entity "ta.AnalysisRun" as Run #FBE7C2 {
+    PK(AnalysisRunId) : int
+    --
+    FK(SourceFileId) : int
+    FK(SensorId) : int
+    SheetName : nvarchar(128)
+    TimestampColumn : nvarchar(150)
+    ValueColumn : nvarchar(150)
+    DateFrom : datetime2
+    DateTo : datetime2
+    .. extreme channel ..
+    BaselineMethod : varchar(20)
+    WindowSize : int
+    EwmaAlpha : decimal(9,4)
+    K_E, K_P, K_M : decimal(9,4)
+    N_P, N_M, N_Exit : int
+    PercentileP, K_IQR : decimal(9,4)
+    .. change channel ..
+    RocWindow, RocBaselineWindow : int
+    RocK : decimal(9,4)
+    FrequencyWindow, FrequencyMinCount : int
+    .. materiality / Max time gap ..
+    W_Magnitude, W_Duration, W_Frequency : decimal(9,4)
+    MaxGapMinutes : decimal(9,2)
+    SkippedReadings : int
+    ReadingsInFile : int
+    .. run ..
+    ParametersJson : nvarchar(max)
+    SummaryJson : nvarchar(max)
+    ResultRowCount : int
+    AppBuild : int
+    AppVersion : varchar(20)
+    GitCommit : varchar(40)
+    RunAtUtc : datetime2
+    RunBy : nvarchar(128)
+    Status : varchar(20)  Created | ResultsLoaded | Failed
+  }
+  entity "ta.ResultFile" as ResultFile #FBE7C2 {
+    PK(ResultFileId) : int
+    --
+    FK(AnalysisRunId) : int
+    FileName : nvarchar(260)
+    Scope : varchar(10)  all | page | filtered
+    FileSizeBytes : bigint
+    UQ(FileSha256) : binary(32)  (+ run)
+    FileContent : varbinary(max)
+    ResultRows : int
+    LoadStatus : varchar(20)
+    LoadMessage : nvarchar(1000)
+    SavedAtUtc : datetime2
+  }
+  entity "stg.AnalysisResult" as stgRes #E6E9ED {
+    PK(ResultFileId) : int
+    PK(SourceRowNumber) : int
+    --
+    [Timestamp], [Value] : nvarchar(40)
+    ... 29 result columns : nvarchar
+    TimeGap_min : nvarchar(40)
+    [Day/Night] : nvarchar(10)
+    StagedAtUtc : datetime2
+  }
+  entity "ta.AnalysisResult" as Result #FBE7C2 {
+    PKFK(AnalysisRunId) : int
+    PK(RowNumber) : int
+    --
+    ReadingTime : datetime2
+    Value : decimal(12,4)
+    DayNight : varchar(10)
+    .. baseline / extreme ..
+    MovingAverage, RollingStdDev : float
+    UpperLimit, LowerLimit : float
+    ZScore, DeltaX : float
+    DeltaUpper, DeltaUpper_pct : float
+    DeltaLower, DeltaLower_pct : float
+    ExtremeFlag : bit
+    ExtremeDirection : varchar(10)  upper | lower | none
+    [State] : varchar(40)
+    PersistenceCount : int
+    EventStartTime, EventEndTime : datetime2
+    MeanZ_event : float
+    ConfirmedShiftFlag : bit
+    MaterialExtremeFlag : bit
+    .. change ..
+    ROC, ROC_MeanBaseline : float
+    ROC_StdDev, ROC_ZScore : float
+    AbnormalChangeFlag : bit
+    FrequencyCount : int
+    MaterialChangeFlag : bit
+    MaterialityScore : float
+    TimeGap_min : float
+  }
+  entity "ta.TimeGap" as TimeGap #FBE7C2 {
+    PKFK(AnalysisRunId) : int
+    PK(GapNumber) : int
+    --
+    BeforeTime : datetime2
+    BeforeValue : float
+    BeforeSourceRow : int
+    AfterTime : datetime2  (removed reading)
+    AfterValue : float
+    AfterSourceRow : int
+    GapMinutes : float
+    GapHours : float
+    EstMissingReadings : int
+    IntervalMinutes : int
+    MeasuredOn : varchar(12)  UTC | local time
+    ContextJson : nvarchar(max)
+  }
+}
+
+package "Reports" #F7F1FC {
+  entity "ta.ReferenceDocument" as RefDoc #E9DBF6 {
+    PK(ReferenceDocumentId) : int
+    --
+    FileName : nvarchar(260)
+    UQ(FileSha256) : binary(32)
+    FileContent : varbinary(max)
+    ExtractedText : nvarchar(max)
+    AddedAtUtc : datetime2
+  }
+  entity "ta.Report" as Report #E9DBF6 {
+    PK(ReportId) : int
+    --
+    FK(AnalysisRunId) : int
+    FK(ResultFileId) : int
+    FK(ReferenceDocumentId) : int
+    FileName : nvarchar(260)
+    LocationLabel : nvarchar(150)
+    UnitsLabel : nvarchar(10)
+    Scope : varchar(10)  all | page | file
+    PeriodStart, PeriodEnd : datetime2
+    AISource : varchar(20)  openai | built-in
+    AIModel : varchar(60)
+    AINote : nvarchar(500)
+    RemovedSentences : int
+    FactsJson, ReportTextJson : nvarchar(max)
+    FileSizeBytes : bigint
+    FileSha256 : binary(32)
+    ReportContent : varbinary(max)  .docx / .xlsx
+    GeneratedAtUtc : datetime2
+    GeneratedBy : nvarchar(128)
+  }
+}
+
+' ---------------------------------------------------------------- foreign keys (one to many)
+Site       ||--o{ Sensor
+Sensor     ||--o{ SourceFile
+SourceFile ||--o{ RawReading
+Sensor     ||--o{ RawReading
+SourceFile ||--o{ Run
+Sensor     ||--o{ Run
+Run        ||--o{ ResultFile
+Run        ||--o{ Result
+Run        ||--o{ TimeGap
+Run        ||--o{ Report
+ResultFile |o--o{ Report
+RefDoc     |o--o{ Report
+
+' ---------------------------------------------------------------- load flow (no foreign key)
+SourceFile ..> stgRaw     : app stages rows as text
+stgRaw     ..> RawReading : ta.usp_LoadRawReadings
+ResultFile ..> stgRes     : app stages CSV rows
+stgRes     ..> Result     : ta.usp_LoadAnalysisResults
+
+legend right
+  <b>Legend</b>
+  <color:#c62828><b>PK</b></color> primary key   <color:#2f6fed>FK</color> foreign key   <color:#1b8a5a>UQ</color> unique
+  ||--o{  one to many (foreign key)
+  ..>      load step (staging -> typed, no FK)
+  <b>Views</b>: ta.vw_RunHistory, ta.vw_AnalysisResult_CsvLayout,
+  ta.vw_RawReading_SourceLayout, ta.vw_Reading
+endlegend
+@enduml
