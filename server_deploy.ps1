@@ -55,7 +55,10 @@ if (-not $admin) {
         }
         $Folder = Join-Path $Work "deploy_$stamp"
         New-Item -ItemType Directory -Force $Folder | Out-Null
-        Copy-Item (Join-Path $Source "*") $Folder -Force
+        # only the package files - never everything in the folder (C:\download can hold large .bak files)
+        foreach ($f in @("extreme_server.zip", "server_deploy.ps1", "deploy_windows_server.ps1")) {
+            if (Test-Path (Join-Path $Source $f)) { Copy-Item (Join-Path $Source $f) $Folder -Force }
+        }
         Get-ChildItem $Folder | ForEach-Object { Info ("copied {0,-30} {1,10:N0} bytes  {2}" -f $_.Name, $_.Length, $_.LastWriteTime) }
     }
     $self = Join-Path $Folder "server_deploy.ps1"

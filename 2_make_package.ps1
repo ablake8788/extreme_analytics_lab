@@ -30,8 +30,12 @@ param([string]$Folder = "C:\download", [string[]]$Also = @("C:\deploy"), [switch
 $ErrorActionPreference = "Continue"
 Set-Location $PSScriptRoot
 function Step($t) { Write-Host ""; Write-Host "== $t ==" -ForegroundColor Cyan }
-function Fail($t) { Write-Host ""; Write-Host "STOPPED: $t" -ForegroundColor Red; exit 1 }
+function Fail($t) { Write-Host ""; Write-Host "STOPPED: $t" -ForegroundColor Red; try { Stop-Transcript | Out-Null } catch {}; Write-Host "Log: $LogFile"; exit 1 }
 function Ok($t)   { Write-Host $t -ForegroundColor Green }
+# everything shown in this window is also saved in logs\step2_make_package_<date-time>.log
+New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot "logs") | Out-Null
+$LogFile = Join-Path $PSScriptRoot ("logs\step2_make_package_{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
+try { Start-Transcript -Path $LogFile -Force | Out-Null } catch { Write-Host "  (no log file: $($_.Exception.Message))" -ForegroundColor Yellow }
 
 $PackageFiles = @("extreme_server.zip", "server_deploy.ps1", "deploy_windows_server.ps1")
 $Helpers      = @("3_deploy_to_server.ps1", "set_email.ps1")      # run on the server; not inside the zip
@@ -118,3 +122,5 @@ Write-Host "  b. On the SERVER, a NORMAL PowerShell window (Start > PowerShell, 
 Write-Host "       powershell -ExecutionPolicy Bypass -File $tsFolder\3_deploy_to_server.ps1" -ForegroundColor Yellow
 
 if ($Connect) { Start-Process mstsc.exe -ArgumentList "`"$rdp`"" }
+try { Stop-Transcript | Out-Null } catch {}
+Write-Host "Log: $LogFile" -ForegroundColor Cyan

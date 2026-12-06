@@ -21,8 +21,12 @@ param([switch]$Fresh, [string]$Commit = "", [string]$Branch = "dev")
 $ErrorActionPreference = "Continue"
 Set-Location $PSScriptRoot
 function Step($t) { Write-Host ""; Write-Host "== $t ==" -ForegroundColor Cyan }
-function Fail($t) { Write-Host ""; Write-Host "STOPPED: $t" -ForegroundColor Red; exit 1 }
+function Fail($t) { Write-Host ""; Write-Host "STOPPED: $t" -ForegroundColor Red; try { Stop-Transcript | Out-Null } catch {}; Write-Host "Log: $LogFile"; exit 1 }
 function Ok($t)   { Write-Host $t -ForegroundColor Green }
+# everything shown in this window is also saved in logs\step1_full_rebuild_<date-time>.log
+New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot "logs") | Out-Null
+$LogFile = Join-Path $PSScriptRoot ("logs\step1_full_rebuild_{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
+try { Start-Transcript -Path $LogFile -Force | Out-Null } catch { Write-Host "  (no log file: $($_.Exception.Message))" -ForegroundColor Yellow }
 function Warn($t) { Write-Host $t -ForegroundColor Yellow }
 
 $started = Get-Date
@@ -89,3 +93,5 @@ if ($Commit) {
 
 Write-Host ""
 Ok "STEP 1 DONE - build $build. Next:  .\2_make_package.ps1"
+try { Stop-Transcript | Out-Null } catch {}
+Write-Host "Log: $LogFile" -ForegroundColor Cyan
