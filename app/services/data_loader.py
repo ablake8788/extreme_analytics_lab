@@ -706,8 +706,8 @@ def _is_units_row(df: pd.DataFrame) -> bool:
         if not isinstance(v, str) or _looks_like_value(v):
             return False
         col_below = below[col].dropna()
-        if col_below.empty:
-            return False
+        if col_below.empty:          # a unit over a column with no values (yet), e.g. an outside temperature
+            continue                 # that is still being filled in - says nothing against a units row
         if col_below.map(_looks_like_value).mean() < 0.9:
             return False
     return checked > 0

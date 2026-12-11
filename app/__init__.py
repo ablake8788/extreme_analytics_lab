@@ -31,6 +31,8 @@ def create_app(config_class=Config):
     app.register_blueprint(history_bp)
     from .routes.email import email_bp  # email generated files to the [email] recipients
     app.register_blueprint(email_bp)
+    from .routes.converter import converter_bp  # Utility tab: convert files to a template layout
+    app.register_blueprint(converter_bp)
     from .security import init_security  # web login (server mode only)
     init_security(app)
     return app

@@ -38,6 +38,8 @@
         border-bottom-color: var(--ti-panel, #fff); box-shadow: inset 0 3px 0 var(--ti-signal, #2f6fed); }
       body.tal-tab-history main > *:not(#talTabs):not(#historyPanel) { display: none !important; }
       body:not(.tal-tab-history) #historyPanel { display: none !important; }
+      body.tal-tab-utility main > *:not(#talTabs):not(#utilityPanel) { display: none !important; }
+      body:not(.tal-tab-utility) #utilityPanel { display: none !important; }
       #historyPanel .hi-intro { color: var(--ti-muted, #5d6975); margin: 0 0 12px; }
       #historyPanel .hi-bar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: flex-end; background: #f6f8f9;
         border: 1px solid var(--ti-line-soft, #e6eaee); border-radius: var(--ti-radius, 6px); padding: 10px 12px; margin: 0 0 12px; }
@@ -101,7 +103,8 @@
     bar.id = 'talTabs';
     bar.setAttribute('role', 'tablist');
     bar.innerHTML = `<button type="button" role="tab" data-tab="analysis" aria-selected="true">Analysis</button>
-      <button type="button" role="tab" data-tab="history" aria-selected="false">History</button>`;
+      <button type="button" role="tab" data-tab="history" aria-selected="false">History</button>
+      <button type="button" role="tab" data-tab="utility" aria-selected="false">Utility</button>`;
     main.insertBefore(bar, main.firstChild);
     panel = document.createElement('section');
     panel.className = 'panel';
@@ -113,6 +116,8 @@
   function show(tab) {
     const hist = tab === 'history';
     document.body.classList.toggle('tal-tab-history', hist);
+    document.body.classList.toggle('tal-tab-utility', tab === 'utility');
+    if (tab === 'utility' && window.TAL_converter) window.TAL_converter.build();   // converter.js
     document.querySelectorAll('#talTabs [data-tab]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === tab)));
     try { sessionStorage.setItem('talTab', tab); } catch (e) { /* storage off */ }
     if (hist && !built) build();
@@ -682,7 +687,7 @@
     tabs();
     let tab = 'analysis';
     try { tab = sessionStorage.getItem('talTab') || 'analysis'; } catch (e) { /* storage off */ }
-    if (tab === 'history') show('history');
+    if (tab === 'history' || tab === 'utility') show(tab);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
   window.TAL_history = { show };

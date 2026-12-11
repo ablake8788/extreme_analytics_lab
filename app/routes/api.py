@@ -1,5 +1,6 @@
 import os
 import uuid
+from pathlib import Path
 import math
 import pandas as pd
 from flask import Blueprint, request, jsonify
@@ -107,7 +108,14 @@ def upload():
     ext = ".xlsx" if file.filename.lower().endswith((".xlsx", ".xlsm")) else ".csv"
     path = Config.UPLOAD_DIR / f"{token}{ext}"
     file.save(str(path))
+    payload, status = upload_payload(path, file.filename)
+    return jsonify(payload), status
 
+
+def upload_payload(path, filename: str):
+    """What the page needs after an upload (also used by the Utility tab's "Open in Analysis")."""
+    path = Path(path)
+    token, ext = path.stem, path.suffix
     try:
         sheets = list_sheets(str(path))
         if sheets:
@@ -117,18 +125,18 @@ def upload():
         columns = column_names(df)
     except DataLoadError as exc:
         os.remove(path)
-        return jsonify({"error": str(exc)}), 400
-    history_writer.remember(path, type="Upload", filename=file.filename, columns=columns)
+        return {"error": str(exc)}, 400
+    history_writer.remember(path, type="Upload", filename=filename, columns=columns)
 
-    return jsonify({
+    return {
         "token": token + ext,
-        "filename": file.filename,
+        "filename": filename,
         "sheets": sheets,
         "columns": columns,
         "row_count": len(df),
         "groups": group_values(df),     # Site / SensorCategory dropdowns at step 2 (files with several)
         "group_combos": group_combos(df),
-    })
+    }, 200
 
 
 @api_bp.get("/columns")

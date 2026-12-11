@@ -68,3 +68,6 @@ upstream/seed/
 !info_main/results/
 # app logs (email.log lists recipients)
 logs/
+
+# Utility tab > File converter results
+converted/
