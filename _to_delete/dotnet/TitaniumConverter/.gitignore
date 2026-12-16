@@ -1,0 +1,10 @@
+bin/
+obj/
+.vs/
+*.user
+TestResults/
+publish/
+src/Titanium.Converter.Web/App_Data/
+src/Titanium.Converter.Web/converted/
+src/Titanium.Converter.Web/logs/
+appsettings.*.local.json

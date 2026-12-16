@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Domain and conversion logic. No external packages, no I/O: everything else plugs in through Abstractions. -->
+  <PropertyGroup>
+    <RootNamespace>Titanium.Converter.Core</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Titanium.Converter.Tests" />
+  </ItemGroup>
+</Project>
